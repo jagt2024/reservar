@@ -26,25 +26,47 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.preprocessing import StandardScaler
+import os
 import warnings
 warnings.filterwarnings('ignore')
 
 # ============================================
 # CONFIGURACIÓN DE API KEYS (OPCIONAL)
 # ============================================
-# Descomenta y completa para usar APIs premium:
+# Las claves se leen desde los "secrets" de Streamlit, NUNCA se escriben en el código.
+#
+#  - Streamlit Cloud: App > Settings > Secrets, y pegar:
+#        FINNHUB_KEY = "tu_clave"
+#        ALPHA_VANTAGE_KEY = "tu_clave"   # opcional
+#        NEWS_API_KEY = "tu_clave"        # opcional
+#
+#  - Local: crear el archivo .streamlit/secrets.toml (junto a este script)
+#    con el mismo contenido. NO subir ese archivo a GitHub (agregarlo a .gitignore).
+#
+#  - Respaldo: si no hay secrets, se intenta con variables de entorno del mismo nombre.
+#
+# Si una clave no existe, la app sigue funcionando con datos de respaldo.
+#
+# Claves gratis:
+#   Finnhub:       https://finnhub.io/register
+#   Alpha Vantage: https://www.alphavantage.co/support/#api-key
+#   NewsAPI:       https://newsapi.org/register
 
-# Alpha Vantage (para datos más detallados)
-# ALPHA_VANTAGE_KEY = "TU_API_KEY_AQUI"
-# Obtén tu key gratis en: https://www.alphavantage.co/support/#api-key
+def get_secret(name, default=""):
+    """Lee una clave de st.secrets (secrets.toml / Streamlit Cloud) o de variables de entorno."""
+    try:
+        value = st.secrets.get(name, None)
+        if value:
+            return str(value).strip()
+    except Exception:
+        # No existe secrets.toml o está mal formado: usar variables de entorno
+        pass
+    return os.environ.get(name, default).strip()
 
-# Finnhub (para noticias y análisis)
-FINNHUB_KEY = "d68ueq1r01qs7u9k27p0d68ueq1r01qs7u9k27pg"
-# Obtén tu key gratis en: https://finnhub.io/register
 
-# NewsAPI (para noticias financieras)
-# NEWS_API_KEY = "TU_API_KEY_AQUI"
-# Obtén tu key gratis en: https://newsapi.org/register
+FINNHUB_KEY = get_secret("FINNHUB_KEY")
+ALPHA_VANTAGE_KEY = get_secret("ALPHA_VANTAGE_KEY")
+NEWS_API_KEY = get_secret("NEWS_API_KEY")
 
 # ============================================
 
@@ -1853,7 +1875,7 @@ with tab4:
     st.info(f"📡 Fuente de datos: {api_source}")
     
     if not has_api:
-        st.warning("⚠️ Para obtener eventos económicos en tiempo real, configura tu API key de Finnhub o Alpha Vantage. Ver: API_CONFIGURATION.md")
+        st.warning("⚠️ Para obtener eventos económicos en tiempo real, agrega FINNHUB_KEY (o ALPHA_VANTAGE_KEY) en Settings > Secrets de Streamlit Cloud, o en .streamlit/secrets.toml si lo ejecutas localmente.")
     
     st.write("Próximos eventos económicos importantes de Estados Unidos:")
     
