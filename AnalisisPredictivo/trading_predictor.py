@@ -221,72 +221,171 @@ def calculate_indicators(df):
         st.error(f"Detalles: {traceback.format_exc()}")
         return None
 
-# Función de predicción con Machine Learning
-def predict_prices(df, days_ahead):
+# ============================================
+# PREDICCIÓN CON MACHINE LEARNING (recursiva)
+# ============================================
+# Mejoras respecto a la versión anterior:
+#  - Predice el RETORNO del día siguiente (serie estable) en lugar del precio absoluto.
+#  - Predicción recursiva: cada día predicho se agrega a la serie y los indicadores
+#    (RSI, MACD, medias, Bollinger, volatilidad, retornos) se recalculan antes de predecir el siguiente.
+#    Así "predecir 30 días" ya no repite el valor de "predecir 1 día".
+#  - Devuelve un rango (≈80%) basado en la volatilidad reciente.
+#  - Valida el modelo con un tramo final de datos (acierto direccional).
+PREDICTION_FEATURES = [
+    'Ret_1', 'Ret_2', 'Ret_3', 'Ret_5', 'Ret_10',
+    'RSI', 'MACD_pct', 'Dist_SMA20', 'Dist_SMA50', 'BB_pos',
+    'Vol_10', 'Vol_20', 'Volume_Ratio',
+]
+
+
+def _build_ml_features(close, volume):
+    """Calcula las features del modelo a partir de las series de cierre y volumen."""
+    f = pd.DataFrame(index=close.index)
+    r = close.pct_change()
+    f['Ret_1'] = r
+    f['Ret_2'] = close.pct_change(2)
+    f['Ret_3'] = close.pct_change(3)
+    f['Ret_5'] = close.pct_change(5)
+    f['Ret_10'] = close.pct_change(10)
+
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rsi = 100 - 100 / (1 + gain / (loss + 1e-12))
+    f['RSI'] = rsi.where((gain + loss) > 0, 50.0)
+
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    f['MACD_pct'] = (ema12 - ema26) / close
+
+    sma20 = close.rolling(20).mean()
+    sma50 = close.rolling(50).mean()
+    std20 = close.rolling(20).std()
+    f['Dist_SMA20'] = close / sma20 - 1
+    f['Dist_SMA50'] = close / sma50 - 1
+    f['BB_pos'] = (close - (sma20 - 2 * std20)) / (4 * std20.replace(0, np.nan))
+
+    f['Vol_10'] = r.rolling(10).std()
+    f['Vol_20'] = r.rolling(20).std()
+    # Activos sin volumen (o volumen 0) -> ratio neutro
+    vol_ratio = volume / volume.rolling(20).mean().replace(0, np.nan) - 1
+    f['Volume_Ratio'] = vol_ratio.replace([np.inf, -np.inf], np.nan).fillna(0)
+    return f.replace([np.inf, -np.inf], np.nan)
+
+
+# Los retornos diarios son muy difíciles de predecir: se usa solo una parte de la señal del modelo
+# para que el error no se acumule (efecto bola de nieve) en predicciones largas.
+PREDICTION_SHRINK = 0.5
+
+
+def _make_rf():
+    return RandomForestRegressor(
+        n_estimators=150, max_depth=5, min_samples_leaf=5,
+        max_features=0.7, random_state=42, n_jobs=-1,
+    )
+
+
+def predict_prices_detailed(df, days_ahead, z=1.28):
+    """
+    Predicción recursiva día a día.
+    Devuelve un dict con: prices, lower, upper (rango ≈80%), importances, features,
+    dir_acc (% acierto direccional en validación), n_test, sigma (volatilidad diaria)
+    o None si no hay datos suficientes.
+    """
     try:
-        df = df.copy()
-        df = df.dropna()
-        
-        if len(df) < 50:
-            return None, None
-        
-        # Preparar features
-        df['Returns'] = df['Close'].pct_change()
-        df['Volume_Change'] = df['Volume'].pct_change()
-        
-        # Features para el modelo
-        feature_columns = ['Returns', 'Volume_Change', 'RSI', 'MACD', 'Volatility']
-        
-        # Verificar que todas las columnas existan
-        for col in feature_columns:
-            if col not in df.columns:
-                st.warning(f"Columna {col} no encontrada. No se puede predecir.")
-                return None, None
-        
-        df_ml = df[feature_columns].copy()
-        df_ml = df_ml.replace([np.inf, -np.inf], np.nan)
-        df_ml = df_ml.dropna()
-        
-        if len(df_ml) < 50:
-            return None, None
-        
-        # Preparar datos
-        X = df_ml.values[:-1]
-        y = df['Close'].values[len(df) - len(df_ml) + 1:]
-        
-        if len(X) != len(y):
-            # Ajustar longitudes
-            min_len = min(len(X), len(y))
-            X = X[:min_len]
-            y = y[:min_len]
-        
-        # Escalar
-        scaler = StandardScaler()
-        X_scaled = scaler.fit_transform(X)
-        
-        # Entrenar modelo
-        model = RandomForestRegressor(n_estimators=100, random_state=42, max_depth=10, n_jobs=-1)
-        model.fit(X_scaled, y)
-        
-        # Predicción
-        predictions = []
-        last_price = df['Close'].iloc[-1]
-        
-        # Usar la última fila de features para predecir
-        last_features = X_scaled[-1].reshape(1, -1)
-        
-        for i in range(days_ahead):
-            pred_price = model.predict(last_features)[0]
-            predictions.append(pred_price)
-            
-            # Para simplificar, mantenemos las mismas features
-            # En un modelo más avanzado, actualizaríamos las features
-        
-        return predictions, model.feature_importances_
-        
+        days_ahead = int(days_ahead)
+        if days_ahead < 1:
+            return None
+
+        d = df.copy()
+        if isinstance(d.columns, pd.MultiIndex):
+            d.columns = d.columns.get_level_values(0)
+        d = d.dropna(subset=['Close'])
+        if len(d) < 80:
+            return None
+
+        close = d['Close'].astype(float)
+        volume = d['Volume'].astype(float).fillna(0) if 'Volume' in d.columns \
+            else pd.Series(0.0, index=close.index)
+
+        # ---- Entrenamiento: features de hoy -> retorno de mañana ----
+        data = _build_ml_features(close, volume)
+        data['y'] = close.pct_change().shift(-1)
+        train = data.dropna(subset=PREDICTION_FEATURES + ['y'])
+        if len(train) < 60:
+            return None
+
+        X = train[PREDICTION_FEATURES].values
+        y = train['y'].values
+        lo, hi = np.percentile(y, [1, 99])      # recorta retornos extremos (outliers)
+        y = np.clip(y, lo, hi)
+
+        # ---- Validación temporal (último 20%) ----
+        dir_acc, n_test = None, 0
+        split = int(len(X) * 0.8)
+        if split >= 40 and len(X) - split >= 10:
+            val_model = _make_rf().fit(X[:split], y[:split])
+            pred_val = val_model.predict(X[split:])
+            actual = y[split:]
+            mask = actual != 0
+            n_test = int(mask.sum())
+            if n_test > 0:
+                dir_acc = float((np.sign(pred_val[mask]) == np.sign(actual[mask])).mean() * 100)
+
+        model = _make_rf().fit(X, y)
+
+        # ---- Predicción recursiva ----
+        sigma = float(close.pct_change().tail(60).std())
+        if not np.isfinite(sigma) or sigma <= 0:
+            sigma = 0.01
+        vol_base = float(volume.tail(20).mean())
+        if not np.isfinite(vol_base):
+            vol_base = 0.0
+
+        close_arr = list(close.values)
+        vol_arr = list(volume.values)
+        window = 150
+        prices = []
+        for _ in range(days_ahead):
+            c = pd.Series(close_arr[-window:])
+            v = pd.Series(vol_arr[-window:])
+            row = _build_ml_features(c, v).iloc[[-1]][PREDICTION_FEATURES]
+            x = row.replace([np.inf, -np.inf], np.nan).fillna(0).values
+            r = float(model.predict(x)[0])
+            r = float(np.clip(r, -3 * sigma, 3 * sigma)) * PREDICTION_SHRINK
+            new_price = close_arr[-1] * (1 + r)
+            prices.append(new_price)
+            close_arr.append(new_price)
+            vol_arr.append(vol_base)
+
+        steps = np.arange(1, days_ahead + 1)
+        prices_arr = np.array(prices)
+        lower = prices_arr * np.exp(-z * sigma * np.sqrt(steps))
+        upper = prices_arr * np.exp(z * sigma * np.sqrt(steps))
+
+        return {
+            'prices': [float(p) for p in prices_arr],
+            'lower': [float(p) for p in lower],
+            'upper': [float(p) for p in upper],
+            'importances': model.feature_importances_,
+            'features': list(PREDICTION_FEATURES),
+            'dir_acc': dir_acc,
+            'n_test': n_test,
+            'sigma': sigma,
+        }
+
     except Exception as e:
         st.error(f"Error en predicción: {str(e)}")
+        return None
+
+
+def predict_prices(df, days_ahead):
+    """Compatibilidad: devuelve (lista_de_precios, importancia_de_features)."""
+    res = predict_prices_detailed(df, days_ahead)
+    if res is None:
         return None, None
+    return res['prices'], res['importances']
+
 
 # Función para análisis de mejores oportunidades de inversión
 @st.cache_data(ttl=300)
@@ -718,13 +817,18 @@ def get_asset_signal(symbol, horizon_days):
             return None
 
         current = float(data["Close"].iloc[-1])
-        preds, _ = predict_prices(data, int(horizon_days))
-        if preds is None or current <= 0:
+        res = predict_prices_detailed(data, int(horizon_days))
+        if res is None or current <= 0:
             return None
 
-        predicted = float(preds[-1])
+        predicted = float(res["prices"][-1])
+        pred_low = float(res["lower"][-1])
+        pred_high = float(res["upper"][-1])
         pred_change = (predicted - current) / current * 100
-        pred_score = min(100.0, max(0.0, (pred_change + 10) * 5))
+        # Cambio esperado medido en "desviaciones" de la volatilidad del horizonte (comparable entre activos)
+        move_scale = res["sigma"] * np.sqrt(max(int(horizon_days), 1)) * 100
+        z_move = max(-1.0, min(1.0, pred_change / move_scale)) if move_scale > 0 else 0.0
+        pred_score = 50.0 + 30.0 * z_move
 
         tech_score, tech_reco = None, None
         adf = analyze_best_investment_opportunities('3d')
@@ -748,6 +852,10 @@ def get_asset_signal(symbol, horizon_days):
             "symbol": symbol,
             "current": current,
             "predicted": predicted,
+            "predicted_low": pred_low,
+            "predicted_high": pred_high,
+            "dir_acc": res["dir_acc"],
+            "sigma": res["sigma"],
             "pred_change": pred_change,
             "tech_score": tech_score,
             "tech_reco": tech_reco,
@@ -824,6 +932,71 @@ def sim_trade(side, symbol, qty, price, fee_pct, signal_action=None):
         "Señal del análisis": signal_action or "-",
     })
     return True, msg
+
+
+def trade_scenarios(side, qty, price, fee_pct, sig, horizon, avg_cost=None):
+    """
+    Ganancia/pérdida estimada de una operación al final del horizonte de predicción.
+    Escenarios: pesimista / esperado / optimista (rango ≈80% según la volatilidad reciente).
+    Incluye comisión de entrada y de salida. Devuelve (DataFrame, dict con datos extra).
+    """
+    fee = fee_pct / 100.0
+    # La predicción parte del último cierre; se aplica el mismo cambio porcentual al precio en vivo
+    # para que los escenarios sean coherentes con el precio al que realmente se opera.
+    base = sig.get("current") or price
+    ratio = price / base if base else 1.0
+    targets = [
+        ("pesimista", sig["predicted_low"] * ratio),
+        ("esperado", sig["predicted"] * ratio),
+        ("optimista", sig["predicted_high"] * ratio),
+    ]
+    rows = []
+    if side == "Compra":
+        invested = qty * price * (1 + fee)
+        for label, tp in targets:
+            pnl = qty * tp * (1 - fee) - invested
+            rows.append({
+                "Escenario": f"{label.capitalize()} (día {horizon})",
+                "Precio": tp,
+                "Resultado ($)": pnl,
+                "Resultado (%)": pnl / invested * 100 if invested else 0.0,
+            })
+        info = {"invested": invested, "breakeven": price * (1 + fee) / (1 - fee)}
+    else:
+        cost = qty * (avg_cost or 0.0)
+        now_pnl = qty * price * (1 - fee) - cost
+        rows.append({
+            "Escenario": "Vender ahora",
+            "Precio": price,
+            "Resultado ($)": now_pnl,
+            "Resultado (%)": now_pnl / cost * 100 if cost else 0.0,
+            "vs. vender ahora ($)": 0.0,
+        })
+        for label, tp in targets:
+            pnl = qty * tp * (1 - fee) - cost
+            rows.append({
+                "Escenario": f"Mantener, {label} (día {horizon})",
+                "Precio": tp,
+                "Resultado ($)": pnl,
+                "Resultado (%)": pnl / cost * 100 if cost else 0.0,
+                "vs. vender ahora ($)": pnl - now_pnl,
+            })
+        info = {"cost": cost, "now_pnl": now_pnl}
+
+    out = pd.DataFrame(rows)
+    out.insert(1, "Estado", np.where(out["Resultado ($)"] >= 0, "🟢 Ganancia", "🔴 Pérdida"))
+    return out, info
+
+
+def _show_scenarios(scen_df):
+    cfg = {
+        "Precio": st.column_config.NumberColumn(format="$%.2f"),
+        "Resultado ($)": st.column_config.NumberColumn(format="$%.2f"),
+        "Resultado (%)": st.column_config.NumberColumn(format="%.2f%%"),
+    }
+    if "vs. vender ahora ($)" in scen_df.columns:
+        cfg["vs. vender ahora ($)"] = st.column_config.NumberColumn(format="$%.2f")
+    st.dataframe(scen_df, use_container_width=True, hide_index=True, column_config=cfg)
 
 
 def build_category_plan(short, horizon):
@@ -952,6 +1125,40 @@ def _render_simulator():
             qty_buy = qty_sell = value
         st.caption(f"Estimado: comprar ≈ {qty_buy:,.6g} uds · vender ≈ {qty_sell:,.6g} uds a ${price:,.2f}")
 
+    # ---------- Ganancia / pérdida estimada de la operación ----------
+    if price and sig:
+        st.markdown(f"**📐 Ganancia / pérdida estimada a {horizon} días**")
+        sc1, sc2 = st.columns(2)
+        with sc1:
+            st.caption("Si compras")
+            if qty_buy > 0:
+                df_buy, info_buy = trade_scenarios("Compra", qty_buy, price, fee_pct, sig, horizon)
+                _show_scenarios(df_buy)
+                st.caption(
+                    f"Inversión total (con comisión): ${info_buy['invested']:,.2f} · "
+                    f"Punto de equilibrio: ${info_buy['breakeven']:,.2f}"
+                )
+            else:
+                st.caption("Indica un monto o cantidad mayor a 0.")
+        with sc2:
+            st.caption("Si vendes")
+            if pos and qty_sell > 0:
+                sell_q = min(qty_sell, pos["qty"])
+                df_sell, info_sell = trade_scenarios("Venta", sell_q, price, fee_pct, sig, horizon, pos["avg_cost"])
+                _show_scenarios(df_sell)
+                st.caption(f"Costo de lo que vendes: ${info_sell['cost']:,.2f}")
+            elif not pos:
+                st.info("No tienes posición en este activo para vender.")
+        reliability = ""
+        if sig.get("dir_acc") is not None:
+            reliability = f" Acierto direccional histórico del modelo: {sig['dir_acc']:.0f}% (50% = azar)."
+        st.caption(
+            "Pesimista/optimista = rango de ≈80% según la volatilidad reciente; incluye comisiones de entrada y salida. "
+            "Es una estimación, no una garantía." + reliability
+        )
+    elif price:
+        st.caption("Sin señal disponible: no se puede estimar la ganancia o pérdida de esta operación.")
+
     b1, b2, b3 = st.columns(3)
     action_sig = sig["action"] if sig else None
     result = None
@@ -1007,6 +1214,28 @@ def _render_simulator():
             if buy_pick is not None:
                 steps.append(f"Comprar {buy_pick['Activo']} con el {alloc}% del efectivo")
             st.write("**Plan:** " + " → ".join(steps))
+            for _, r in sells.iterrows():
+                s_sym = r["Símbolo"]
+                s_px, _ = get_live_price(s_sym)
+                held_pos = sim["positions"].get(s_sym)
+                if s_px and held_pos:
+                    pnl_now = held_pos["qty"] * s_px * (1 - fee_rate) - held_pos["qty"] * held_pos["avg_cost"]
+                    st.caption(
+                        f"{'🟢' if pnl_now >= 0 else '🔴'} Vender {r['Activo']} ahora: "
+                        f"P&L realizado estimado ${pnl_now:,.2f}"
+                    )
+            if buy_pick is not None:
+                b_sym = buy_pick["Símbolo"]
+                b_px, _ = get_live_price(b_sym)
+                b_sig = get_asset_signal(b_sym, horizon)
+                b_budget = sim["cash"] * alloc / 100.0
+                if b_px and b_sig and b_budget > 0:
+                    b_qty = b_budget / (b_px * (1 + fee_rate))
+                    st.caption(
+                        f"Comprar {buy_pick['Activo']} con ${b_budget:,.2f}: ganancia/pérdida estimada a {horizon} días"
+                    )
+                    b_df, _ = trade_scenarios("Compra", b_qty, b_px, fee_pct, b_sig, horizon)
+                    _show_scenarios(b_df)
 
         if p3.button("▶️ Ejecutar plan", disabled=(sells.empty and buy_pick is None), key="sim_run_plan"):
             outcomes = []
@@ -1215,7 +1444,9 @@ with tab1:
         st.subheader("🔮 Predicción de Precios")
         
         with st.spinner('Generando predicciones con Machine Learning...'):
-            predictions, feature_importance = predict_prices(df, prediction_period)
+            pred_result = predict_prices_detailed(df, prediction_period)
+            predictions = pred_result['prices'] if pred_result else None
+            feature_importance = pred_result['importances'] if pred_result else None
         
         if predictions is not None:
             # Crear fechas futuras
@@ -1292,6 +1523,23 @@ with tab1:
                     y=df['SMA_50'],
                     name='SMA 50',
                     line=dict(color='purple', width=1, dash='dot')
+                ),
+                row=1, col=1
+            )
+            
+            # Rango esperado de la predicción (~80%)
+            fig.add_trace(
+                go.Scatter(
+                    x=future_dates, y=pred_result['upper'], name='Rango superior',
+                    line=dict(color='rgba(255, 107, 53, 0.25)', width=1), showlegend=False
+                ),
+                row=1, col=1
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=future_dates, y=pred_result['lower'], name='Rango esperado (~80%)',
+                    line=dict(color='rgba(255, 107, 53, 0.25)', width=1),
+                    fill='tonexty', fillcolor='rgba(255, 107, 53, 0.12)'
                 ),
                 row=1, col=1
             )
@@ -1386,6 +1634,14 @@ with tab1:
                 st.write(f"**Precio Actual:** ${current_price:.2f}")
                 st.write(f"**Precio Predicho ({prediction_period} días):** ${predictions[-1]:.2f}")
                 st.write(f"**Cambio Esperado:** {pred_change:.2f}%")
+                st.write(
+                    f"**Rango esperado (~80%):** ${pred_result['lower'][-1]:.2f} – ${pred_result['upper'][-1]:.2f}"
+                )
+                if pred_result.get('dir_acc') is not None:
+                    st.caption(
+                        f"Acierto direccional del modelo en validación: {pred_result['dir_acc']:.0f}% "
+                        f"({pred_result['n_test']} días; 50% equivale al azar)"
+                    )
                 
                 if pred_change > 5:
                     st.success("🚀 Tendencia alcista fuerte")
@@ -1399,7 +1655,7 @@ with tab1:
             with col2:
                 st.subheader("🎯 Importancia de Features")
                 if feature_importance is not None:
-                    feature_names = ['Returns', 'Volume_Change', 'RSI', 'MACD', 'Volatility']
+                    feature_names = pred_result['features']
                     importance_df = pd.DataFrame({
                         'Feature': feature_names,
                         'Importancia': feature_importance
