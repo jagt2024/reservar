@@ -2,12 +2,12 @@
 import re
 import smtplib
 import ssl
+import sys
 import time
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from urllib.parse import quote
 
-import requests
 import streamlit as st
 
 # ---------------------------------------------------------------- Configuración
@@ -46,75 +46,70 @@ st.markdown(
 )
 
 
-# ---------------------------------------------------------------- Turso (HTTP API)
-def _turso_base_url() -> str:
-    url = st.secrets["TURSO_DATABASE_URL"].strip()
-    return url.replace("libsql://", "https://", 1).rstrip("/")
+# ---------------------------------------------------------------- Base de datos: TURSO (libSQL)
+# Misma conexión que usa solar_app.py: el módulo db_conn.py, que imita la API de sqlite3
+# (connect / cursor / execute / commit / close). Configuración: variables
+# TURSO_DATABASE_URL y TURSO_AUTH_TOKEN (entorno o Settings → Secrets de Streamlit).
+import db_conn
+
+TABLA = "registro_clientes"
 
 
-def _arg(value):
-    if value is None:
-        return {"type": "null"}
-    if isinstance(value, bool):
-        return {"type": "integer", "value": str(int(value))}
-    if isinstance(value, int):
-        return {"type": "integer", "value": str(value)}
-    return {"type": "text", "value": str(value)}
+def get_conn():
+    return db_conn.connect()
 
 
-def turso_execute(sql: str, args: tuple = ()) -> None:
-    """Ejecuta una sentencia en Turso usando su API HTTP (sin dependencias nativas)."""
-    payload = {
-        "requests": [
-            {"type": "execute", "stmt": {"sql": sql, "args": [_arg(a) for a in args]}},
-            {"type": "close"},
-        ]
-    }
-    resp = requests.post(
-        f"{_turso_base_url()}/v2/pipeline",
-        json=payload,
-        headers={"Authorization": f"Bearer {st.secrets['TURSO_AUTH_TOKEN']}"},
-        timeout=15,
-    )
-    resp.raise_for_status()
-    result = resp.json()["results"][0]
-    if result.get("type") == "error":
-        raise RuntimeError(result["error"].get("message", "Error en Turso"))
-
-
-@st.cache_resource(show_spinner=False)
-def init_db() -> bool:
-    turso_execute(
-        """
-        CREATE TABLE IF NOT EXISTS clientes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            nombre TEXT NOT NULL,
-            correo TEXT NOT NULL,
-            celular TEXT NOT NULL,
-            sistema TEXT,
-            mensaje TEXT,
-            acepta_datos INTEGER NOT NULL DEFAULT 1,
-            creado_en TEXT NOT NULL
+def init_db():
+    conn = get_conn()
+    try:
+        c = conn.cursor()
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS registro_clientes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nombre TEXT NOT NULL,
+                correo TEXT NOT NULL,
+                celular TEXT NOT NULL,
+                sistema TEXT,
+                mensaje TEXT,
+                acepta_datos INTEGER NOT NULL DEFAULT 1,
+                creado_en TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# El esquema se crea UNA sola vez por proceso (cada init es un viaje de red a Turso).
+# st.cache_resource no guarda excepciones: si falla, el siguiente rerun reintenta.
+@st.cache_resource(show_spinner=False)
+def _inicializar_esquema_una_vez():
+    init_db()
     return True
 
 
 def save_lead(lead: dict) -> None:
-    turso_execute(
-        "INSERT INTO clientes (nombre, correo, celular, sistema, mensaje, acepta_datos, creado_en) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (
-            lead["nombre"],
-            lead["correo"],
-            lead["celular"],
-            lead["sistema"] or None,
-            lead["mensaje"] or None,
-            1,
-            lead["creado_en"],
-        ),
-    )
+    conn = get_conn()
+    try:
+        conn.execute(
+            "INSERT INTO registro_clientes "
+            "(nombre, correo, celular, sistema, mensaje, acepta_datos, creado_en) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (
+                lead["nombre"],
+                lead["correo"],
+                lead["celular"],
+                lead["sistema"] or None,
+                lead["mensaje"] or None,
+                1,
+                lead["creado_en"],
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------- Correo (Gmail SMTP)
@@ -186,6 +181,20 @@ def validate(nombre: str, correo: str, celular: str, acepta: bool) -> list[str]:
     return errors
 
 
+# ---------------------------------------------------------------- Arranque: esquema en Turso
+try:
+    _inicializar_esquema_una_vez()
+except Exception as _e_bd:  # noqa: BLE001
+    # Streamlit Cloud oculta el mensaje de las excepciones no capturadas: el detalle va al log
+    # (no se muestra al público para no exponer datos internos).
+    print(f"[ERROR] No se pudo conectar con Turso: {type(_e_bd).__name__}: {_e_bd}", file=sys.stderr)
+    st.error("⚠ No pudimos conectar con el sistema en este momento. Suele ser momentáneo: "
+             "pulsa Reintentar o escríbenos por WhatsApp al 320 551 1091.")
+    if st.button("🔄 Reintentar", key="_reintentar_bd"):
+        st.rerun()
+    st.stop()
+
+
 # ---------------------------------------------------------------- Interfaz
 if st.session_state.get("registrado"):
     lead = st.session_state["registrado"]
@@ -238,11 +247,10 @@ if enviar:
     # 1) Guardar en Turso (si falla, no se confirma al cliente)
     try:
         with st.spinner("Guardando tus datos..."):
-            init_db()
             save_lead(lead)
     except Exception as exc:  # noqa: BLE001
         st.error("No pudimos guardar tus datos en este momento. Escríbenos por WhatsApp al 320 551 1091.")
-        print(f"[ERROR] Turso: {exc}")
+        print(f"[ERROR] Turso (insert): {type(exc).__name__}: {exc}", file=sys.stderr)
         st.stop()
 
     st.session_state["ultimo_envio"] = ahora

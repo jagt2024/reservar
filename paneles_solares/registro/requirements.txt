@@ -1,4 +1,4 @@
 # SolarCalc Pro · Formulario de registro
 # Probado con Python 3.10 a 3.12
+# db_conn.py (conexión a Turso) usa solo la librería estándar: no necesita paquetes extra.
 streamlit>=1.36,<2.0
-requests>=2.31,<3.0
