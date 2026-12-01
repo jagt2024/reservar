@@ -1,0 +1,4 @@
+# SolarCalc Pro · Formulario de registro
+# Probado con Python 3.10 a 3.12
+streamlit>=1.36,<2.0
+requests>=2.31,<3.0
