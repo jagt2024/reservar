@@ -44,6 +44,13 @@ section[data-testid="stSidebar"] div.stButton>button{justify-content:flex-start;
 .stTabs [data-baseweb="tab-list"]{background:var(--card);border-radius:12px;padding:4px;gap:4px}
 .stTabs [data-baseweb="tab"]{border-radius:8px;padding:0 16px;color:var(--dim)}
 .stTabs [aria-selected="true"]{background:rgba(0,212,255,.15);color:var(--cyan)}
+
+[data-testid="stWidgetLabel"] p,
+[data-testid="stRadio"] label p,
+[data-testid="stCheckbox"] label p,
+.stApp h1, .stApp h2, .stApp h3 {
+  color: #e2e8f0 !important;
+}
 </style>
 """, unsafe_allow_html=True)
 
