@@ -51,6 +51,9 @@ section[data-testid="stSidebar"] div.stButton>button{justify-content:flex-start;
 .stApp h1, .stApp h2, .stApp h3 {
   color: #e2e8f0 !important;
 }
+.stApp textarea,.stApp input{color:#e2e8f0!important;-webkit-text-fill-color:#e2e8f0!important;
+  caret-color:#00d4ff;background-color:#0a1628!important}
+.stApp textarea::placeholder,.stApp input::placeholder{color:#94a3b8!important;-webkit-text-fill-color:#94a3b8!important}
 </style>
 """, unsafe_allow_html=True)
 
@@ -149,19 +152,20 @@ def portal_cliente():
         st.success("Recibimos tu solicitud. Un asesor te contactará pronto.")
         if st.session_state.pop("fallidos", 0):
             st.warning("Algunos archivos no se pudieron guardar; tu asesor te los pedirá de nuevo.")
+    n = st.session_state.get("num_envio", 0)
     with st.form("publico"):
-        tipo = st.radio("¿Qué necesitas?", ["Cotización", "Información"], horizontal=True)
-        producto = st.selectbox("Producto", RAMOS)
-        nombre = st.text_input("Nombre completo o razón social", max_chars=120)
-        ident = st.text_input("Cédula / NIT", max_chars=20)
-        tel = st.text_input("Teléfono", max_chars=20)
-        email = st.text_input("Correo", max_chars=120)
-        mensaje = st.text_area("Cuéntanos qué quieres asegurar", max_chars=1500)
+        tipo = st.radio("¿Qué necesitas?", ["Cotización", "Información"], horizontal=True, key=f"pub_tipo{n}")
+        producto = st.selectbox("Producto", RAMOS, key=f"pub_producto{n}")
+        nombre = st.text_input("Nombre completo o razón social", max_chars=120, key=f"pub_nombre{n}")
+        ident = st.text_input("Cédula / NIT", max_chars=20, key=f"pub_ident{n}")
+        tel = st.text_input("Teléfono", max_chars=20, key=f"pub_tel{n}")
+        email = st.text_input("Correo", max_chars=120, key=f"pub_email{n}")
+        mensaje = st.text_area("Cuéntanos qué quieres asegurar", max_chars=1500, key=f"pub_mensaje{n}")
         archivos = st.file_uploader(
             f"Adjunta documentos: cédula, tarjeta de propiedad, póliza actual, etc. "
             f"(máximo {MAX_ARCHIVOS} archivos de {MAX_MB} MB, 15 MB en total)",
-            type=list(TIPOS), accept_multiple_files=True)
-        acepta = st.checkbox("Autorizo el tratamiento de mis datos personales para atender esta solicitud")
+            type=list(TIPOS), accept_multiple_files=True, key=f"pub_archivos{n}")
+        acepta = st.checkbox("Autorizo el tratamiento de mis datos personales para atender esta solicitud", key=f"pub_acepta{n}")
         enviar = st.form_submit_button("Enviar solicitud", use_container_width=True)
     if not enviar:
         return
@@ -199,6 +203,7 @@ def portal_cliente():
             print("Aviso de solicitud no enviado:", e)
         st.session_state.ultimo_envio = time.time()
         st.session_state.enviada = True
+        st.session_state.num_envio = n + 1
         st.rerun()
 
 def solicitudes():
