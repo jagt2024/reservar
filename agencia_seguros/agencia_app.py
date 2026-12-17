@@ -1,0 +1,438 @@
+import hmac, re, smtplib, sqlite3, time
+from datetime import date, datetime, timedelta
+from email.message import EmailMessage
+from zoneinfo import ZoneInfo
+import pandas as pd
+import streamlit as st
+import db_conn
+
+st.set_page_config(page_title="Agencia de Seguros", page_icon="🛡️", layout="wide")
+
+NEGOCIO = "Agencia de Seguros"
+
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=Inconsolata:wght@400;600;700&display=swap');
+:root{--bg:#050b1a;--card:#0d1f3c;--card2:#0a1628;--cyan:#00d4ff;--green:#00ff88;--red:#ff4757;
+  --yellow:#ffd32a;--purple:#a29bfe;--text:#e2e8f0;--dim:#94a3b8;--border:rgba(0,212,255,.2)}
+.stApp{background:linear-gradient(135deg,var(--bg),#091428 50%,var(--bg));color:var(--text)}
+.stApp,h1,h2,h3,p,label,button,input,textarea{font-family:'Syne',sans-serif!important}
+#MainMenu,footer,.stDeployButton{display:none!important}
+header[data-testid="stHeader"]{background:transparent}
+section[data-testid="stSidebar"]{background:rgba(5,11,26,.97);border-right:1px solid var(--border)}
+div.stButton>button,.stDownloadButton>button,[data-testid="stFormSubmitButton"] button{
+  min-height:48px;border-radius:14px;border:1.5px solid var(--border);color:var(--text);
+  background:linear-gradient(135deg,var(--card),var(--card2));text-transform:uppercase;
+  letter-spacing:1px;font-weight:700;transition:border-color .2s,box-shadow .2s}
+div.stButton>button:hover,.stDownloadButton>button:hover,[data-testid="stFormSubmitButton"] button:hover{
+  border-color:var(--cyan);color:var(--cyan);box-shadow:0 0 24px rgba(0,212,255,.35)}
+div.stButton>button[kind="primary"]{background:linear-gradient(135deg,#0a3d62,#1a5276);
+  border-color:var(--cyan);color:var(--cyan)}
+section[data-testid="stSidebar"] div.stButton>button{justify-content:flex-start;padding-left:18px}
+[data-testid="stForm"],[data-testid="stDataFrame"]{border:1px solid var(--border);border-radius:16px}
+[data-testid="stForm"]{background:rgba(13,31,60,.55)}
+.main-header{text-align:center;padding:8px 0 18px}
+.main-logo{font-size:clamp(28px,5vw,46px);font-weight:800;line-height:1.1;
+  background:linear-gradient(90deg,var(--cyan),var(--green));-webkit-background-clip:text;
+  -webkit-text-fill-color:transparent}
+.main-tagline{color:var(--dim);letter-spacing:3px;text-transform:uppercase;font-size:13px;margin-top:6px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:18px}
+.kpi-card{background:var(--card);border:1px solid var(--border);border-top:3px solid var(--c);
+  border-radius:16px;padding:20px;text-align:center}
+.kpi-value{font-family:'Inconsolata',monospace;font-size:34px;font-weight:700;color:var(--c);line-height:1}
+.kpi-label{font-size:11px;color:var(--dim);letter-spacing:2px;text-transform:uppercase;margin-top:8px}
+.stTabs [data-baseweb="tab-list"]{background:var(--card);border-radius:12px;padding:4px;gap:4px}
+.stTabs [data-baseweb="tab"]{border-radius:8px;padding:0 16px;color:var(--dim)}
+.stTabs [aria-selected="true"]{background:rgba(0,212,255,.15);color:var(--cyan)}
+</style>
+""", unsafe_allow_html=True)
+
+def encabezado(subtitulo):
+    st.markdown(f'<div class="main-header"><div class="main-logo">🛡️ {NEGOCIO}</div>'
+                f'<div class="main-tagline">{subtitulo}</div></div>', unsafe_allow_html=True)
+
+def kpis(items):
+    st.markdown('<div class="kpis">' + "".join(
+        f'<div class="kpi-card" style="--c:var(--{c})"><div class="kpi-value">{v}</div>'
+        f'<div class="kpi-label">{t}</div></div>' for t, v, c in items) + '</div>',
+        unsafe_allow_html=True)
+
+RAMOS = ["Autos", "SOAT", "Vida", "Salud", "Hogar", "Incendio", "Accidentes", "Exequial",
+         "Responsabilidad civil", "Cumplimiento", "Transporte", "Pyme / Empresarial",
+         "ARL", "Viajes", "Mascotas", "Otro"]
+ETAPAS = ["Prospecto", "Contactado", "Cotizado", "Cliente", "Inactivo"]
+ESTADOS = ["Vigente", "En trámite", "Renovada", "Vencida", "Cancelada"]
+CANALES = ["Llamada", "WhatsApp", "Correo", "Visita", "Reunión", "Siniestro"]
+MAX_MB = 5
+
+def hoy():
+    return datetime.now(ZoneInfo("America/Bogota")).date()
+
+def q(sql, params=()):
+    conn = db_conn.connect()
+    conn.row_factory = sqlite3.Row
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+def run(sql, params=()):
+    return db_conn.connect().execute(sql, params).lastrowid
+
+@st.cache_resource
+def crear_tablas():
+    for ddl in (
+        """seg_clientes(id INTEGER PRIMARY KEY, identificacion TEXT UNIQUE NOT NULL,
+           nombre TEXT NOT NULL, telefono TEXT, email TEXT, direccion TEXT,
+           nacimiento TEXT, etapa TEXT, notas TEXT)""",
+        """seg_polizas(id INTEGER PRIMARY KEY, cliente_id INTEGER NOT NULL,
+           numero TEXT NOT NULL, aseguradora TEXT NOT NULL, ramo TEXT, inicio TEXT,
+           fin TEXT, prima REAL, comision REAL, estado TEXT, detalle TEXT,
+           UNIQUE(aseguradora, numero, inicio))""",
+        """seg_seguimientos(id INTEGER PRIMARY KEY, cliente_id INTEGER NOT NULL,
+           fecha TEXT, canal TEXT, nota TEXT, proxima TEXT, hecho INTEGER DEFAULT 0,
+           operador TEXT)""",
+        """seg_documentos(id INTEGER PRIMARY KEY, cliente_id INTEGER NOT NULL,
+           nombre TEXT, mime TEXT, contenido BLOB, fecha TEXT, operador TEXT)""",
+        """seg_correos(id INTEGER PRIMARY KEY, cliente_id INTEGER, fecha TEXT,
+           destino TEXT, asunto TEXT, cuerpo TEXT, operador TEXT)""",
+        """seg_solicitudes(id INTEGER PRIMARY KEY, fecha TEXT, tipo TEXT, producto TEXT,
+           identificacion TEXT, nombre TEXT, telefono TEXT, email TEXT, mensaje TEXT,
+           estado TEXT, aviso INTEGER DEFAULT 0)""",
+    ):
+        run("CREATE TABLE IF NOT EXISTS " + ddl)
+
+def avisar_agencia(d):
+    cfg = st.secrets["emails"]
+    m = EmailMessage()
+    m["From"] = cfg["smtp_user"]
+    m["To"] = cfg.get("agencia", cfg["smtp_user"])
+    m["Reply-To"] = d["email"]
+    m["Subject"] = f"Nueva solicitud de {d['tipo'].lower()}: {d['producto']}"
+    m.set_content("\n".join(f"{k.capitalize()}: {v}" for k, v in d.items() if k != "estado"))
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
+        s.login(cfg["smtp_user"], cfg["smtp_password"])
+        s.send_message(m)
+
+def portal_cliente():
+    """Formulario público: solo escribe; nunca muestra datos guardados."""
+    if st.session_state.pop("enviada", False):
+        st.success("Recibimos tu solicitud. Un asesor te contactará pronto.")
+    with st.form("publico"):
+        tipo = st.radio("¿Qué necesitas?", ["Cotización", "Información"], horizontal=True)
+        producto = st.selectbox("Producto", RAMOS)
+        nombre = st.text_input("Nombre completo o razón social", max_chars=120)
+        ident = st.text_input("Cédula / NIT", max_chars=20)
+        tel = st.text_input("Teléfono", max_chars=20)
+        email = st.text_input("Correo", max_chars=120)
+        mensaje = st.text_area("Cuéntanos qué quieres asegurar", max_chars=1500)
+        acepta = st.checkbox("Autorizo el tratamiento de mis datos personales para atender esta solicitud")
+        enviar = st.form_submit_button("Enviar solicitud", use_container_width=True)
+    if not enviar:
+        return
+    nombre, ident, tel, email = (x.strip() for x in (nombre, ident, tel, email))
+    if not (nombre and ident and tel and re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+", email)):
+        st.error("Completa nombre, identificación, teléfono y un correo válido.")
+    elif not acepta:
+        st.error("Debes autorizar el tratamiento de datos.")
+    elif time.time() - st.session_state.get("ultimo_envio", 0) < 60:
+        st.warning("Espera un minuto antes de enviar otra solicitud.")
+    else:
+        d = {"fecha": str(hoy()), "tipo": tipo, "producto": producto, "identificacion": ident,
+             "nombre": nombre, "telefono": tel, "email": email, "mensaje": mensaje, "estado": "Nueva"}
+        id_ = run(f"INSERT INTO seg_solicitudes({','.join(d)}) VALUES({','.join('?' * len(d))})",
+                  list(d.values()))
+        # Inscribe al prospecto sin modificar ni revelar clientes ya existentes
+        run("""INSERT OR IGNORE INTO seg_clientes(identificacion,nombre,telefono,email,etapa)
+               VALUES(?,?,?,?,'Prospecto')""", [ident, nombre, tel, email])
+        try:
+            avisar_agencia(d)
+            run("UPDATE seg_solicitudes SET aviso=1 WHERE id=?", [id_])
+        except Exception as e:
+            print("Aviso de solicitud no enviado:", e)
+        st.session_state.ultimo_envio = time.time()
+        st.session_state.enviada = True
+        st.rerun()
+
+def solicitudes():
+    filas = q("SELECT * FROM seg_solicitudes ORDER BY id DESC")
+    tabla(filas, "Aún no hay solicitudes.", "solicitudes.csv")
+    if not filas:
+        return
+    st.caption("La columna aviso en 0 indica que el correo a la agencia no salió.")
+    por_id = {f["id"]: f for f in filas}
+    i = st.selectbox("Gestionar", list(por_id), format_func=lambda i:
+                     f"#{i} {por_id[i]['nombre']} · {por_id[i]['producto']}")
+    estados = ["Nueva", "En gestión", "Cerrada"]
+    estado = st.selectbox("Estado", estados, estados.index(por_id[i]["estado"]), key=f"est{i}")
+    if st.button("Actualizar estado"):
+        run("UPDATE seg_solicitudes SET estado=? WHERE id=?", [estado, i])
+        st.rerun()
+
+def login():
+    pins = dict(st.secrets.get("operadores_pins", {}))
+    if not pins:
+        st.error("Agrega la sección [operadores_pins] en secrets.toml.")
+        st.stop()
+    with st.columns([1, 2, 1])[1], st.form("login"):
+        op = st.selectbox("Operador", list(pins))
+        pin = st.text_input("Clave", type="password")
+        if st.form_submit_button("Ingresar", use_container_width=True):
+            if hmac.compare_digest(pin.encode(), str(pins[op]).encode()):
+                st.session_state.op = op
+                st.rerun()
+            st.error("Clave incorrecta.")
+
+def guardar(tabla, datos, id_=None):
+    cols = list(datos)
+    try:
+        if id_:
+            run(f"UPDATE {tabla} SET {','.join(c + '=?' for c in cols)} WHERE id=?",
+                [*datos.values(), id_])
+        else:
+            run(f"INSERT INTO {tabla}({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                list(datos.values()))
+        st.toast("Guardado")
+        return True
+    except sqlite3.IntegrityError:
+        st.error("Ya existe un registro con esa identificación o número de póliza.")
+        return False
+
+def elegir_cliente(clave):
+    cl = {c["id"]: c for c in q("SELECT * FROM seg_clientes ORDER BY nombre")}
+    if not cl:
+        st.info("Primero registra un cliente en la sección Clientes.")
+        st.stop()
+    i = st.selectbox("Cliente", list(cl), key=clave,
+                     format_func=lambda i: f"{cl[i]['nombre']} ({cl[i]['identificacion']})")
+    return cl[i]
+
+def tabla(filas, vacio="Sin registros todavía.", archivo=None):
+    if not filas:
+        st.caption(vacio)
+        return
+    df = pd.DataFrame(filas)
+    st.dataframe(df, hide_index=True, use_container_width=True)
+    if archivo:
+        st.download_button("Descargar CSV", df.to_csv(index=False).encode("utf-8-sig"),
+                           archivo, "text/csv")
+
+def por_vencer(dias):
+    return q("""SELECT c.nombre cliente, c.telefono, c.email, p.ramo, p.aseguradora,
+        p.numero, p.fin vence, p.prima FROM seg_polizas p
+        JOIN seg_clientes c ON c.id=p.cliente_id
+        WHERE p.estado IN ('Vigente','Vencida') AND p.fin<=? ORDER BY p.fin""",
+             [str(hoy() + timedelta(days=dias))])
+
+def barras(filas, x, y, color):
+    if filas:
+        st.bar_chart(pd.DataFrame(filas), x=x, y=y, color=color, horizontal=True)
+    else:
+        st.caption("Aún no hay datos para graficar.")
+
+def panel():
+    dias = st.slider("Alertar vencimientos en los próximos (días)", 7, 90, 30)
+    r = q("""SELECT COUNT(*) n, COALESCE(SUM(prima),0) prima,
+             COALESCE(SUM(prima*comision/100),0) com FROM seg_polizas
+             WHERE estado='Vigente' AND fin>=?""", [str(hoy())])[0]
+    total = q("SELECT COUNT(*) n FROM seg_clientes")[0]["n"]
+    vencen = por_vencer(dias)
+    pend = q("""SELECT s.proxima fecha, c.nombre cliente, c.telefono, s.nota, s.operador
+        FROM seg_seguimientos s JOIN seg_clientes c ON c.id=s.cliente_id
+        WHERE s.hecho=0 AND s.proxima<=? ORDER BY s.proxima""", [str(hoy())])
+    kpis([("Pólizas vigentes", r["n"], "cyan"), ("Clientes", total, "purple"),
+          ("Primas vigentes", f"$ {r['prima']:,.0f}", "green"),
+          ("Comisiones estimadas", f"$ {r['com']:,.0f}", "green"),
+          ("Vencidas o por vencer", len(vencen), "yellow"),
+          ("Seguimientos pendientes", len(pend), "red")])
+    t1, t2, t3 = st.tabs(["⏰ Vencimientos", "📞 Seguimientos", "📈 Cartera"])
+    with t1:
+        tabla(vencen, "Nada por renovar en este plazo.", "vencimientos.csv")
+    with t2:
+        tabla(pend, "Estás al día.")
+    with t3:
+        a, b = st.columns(2)
+        with a:
+            st.subheader("Primas por ramo")
+            barras(q("""SELECT ramo Ramo, SUM(prima) Prima FROM seg_polizas
+                WHERE estado='Vigente' AND fin>=? GROUP BY ramo""", [str(hoy())]),
+                "Ramo", "Prima", "#00d4ff")
+        with b:
+            st.subheader("Clientes por etapa")
+            barras(q("SELECT etapa Etapa, COUNT(*) Clientes FROM seg_clientes GROUP BY etapa"),
+                   "Etapa", "Clientes", "#00ff88")
+
+def clientes():
+    filas = q("SELECT * FROM seg_clientes ORDER BY nombre")
+    texto = st.text_input("Buscar por nombre, identificación o teléfono").lower()
+    tabla([f for f in filas if texto in f"{f['nombre']} {f['identificacion']} {f['telefono']}".lower()],
+          archivo="clientes.csv")
+    por_id = {f["id"]: f for f in filas}
+    i = st.selectbox("Editar o crear", [0, *por_id],
+                     format_func=lambda i: por_id[i]["nombre"] if i else "Nuevo cliente")
+    f = por_id.get(i, {})
+    with st.form(f"cli{i}", clear_on_submit=not i):
+        a, b = st.columns(2)
+        d = {"identificacion": a.text_input("Cédula / NIT", f.get("identificacion", "")).strip(),
+             "nombre": b.text_input("Nombre o razón social", f.get("nombre", "")).strip(),
+             "telefono": a.text_input("Teléfono", f.get("telefono", "")),
+             "email": b.text_input("Correo", f.get("email", "")).strip(),
+             "direccion": a.text_input("Dirección", f.get("direccion", "")),
+             "nacimiento": str(b.date_input("Fecha de nacimiento",
+                 date.fromisoformat(f["nacimiento"]) if f.get("nacimiento") not in (None, "", "None") else None,
+                 min_value=date(1920, 1, 1), max_value=hoy())),
+             "etapa": a.selectbox("Etapa", ETAPAS, ETAPAS.index(f.get("etapa", ETAPAS[0]))),
+             "notas": st.text_area("Notas", f.get("notas", ""))}
+        if st.form_submit_button("Guardar cliente"):
+            if not d["identificacion"] or not d["nombre"]:
+                st.error("La identificación y el nombre son obligatorios.")
+            elif guardar("seg_clientes", d, i) and i:
+                st.rerun()
+
+def polizas():
+    cli = elegir_cliente("pol_cli")
+    filas = q("SELECT * FROM seg_polizas WHERE cliente_id=? ORDER BY fin DESC", [cli["id"]])
+    tabla(filas)
+    por_id = {f["id"]: f for f in filas}
+    i = st.selectbox("Editar o crear", [0, *por_id], format_func=lambda i:
+                     f"{por_id[i]['ramo']} {por_id[i]['numero']}" if i else "Nueva póliza")
+    f = por_id.get(i, {})
+    with st.form(f"pol{cli['id']}_{i}", clear_on_submit=not i):
+        a, b = st.columns(2)
+        ini = date.fromisoformat(f["inicio"]) if f else hoy()
+        d = {"cliente_id": cli["id"],
+             "numero": a.text_input("Número de póliza", f.get("numero", "")).strip(),
+             "aseguradora": b.text_input("Aseguradora", f.get("aseguradora", "")).strip(),
+             "ramo": a.selectbox("Ramo", RAMOS, RAMOS.index(f.get("ramo", RAMOS[0]))),
+             "estado": b.selectbox("Estado", ESTADOS, ESTADOS.index(f.get("estado", ESTADOS[0]))),
+             "inicio": a.date_input("Inicio", ini),
+             "fin": b.date_input("Vencimiento", date.fromisoformat(f["fin"]) if f else ini + timedelta(days=365)),
+             "prima": a.number_input("Prima", 0.0, value=float(f.get("prima", 0)), step=10000.0),
+             "comision": b.number_input("Comisión %", 0.0, 100.0, float(f.get("comision", 10))),
+             "detalle": st.text_area("Bien asegurado, coberturas y observaciones", f.get("detalle", ""))}
+        if st.form_submit_button("Guardar póliza"):
+            if not d["numero"] or not d["aseguradora"] or d["fin"] <= d["inicio"]:
+                st.error("Completa número y aseguradora; el vencimiento debe ser posterior al inicio.")
+            else:
+                d["inicio"], d["fin"] = str(d["inicio"]), str(d["fin"])
+                if guardar("seg_polizas", d, i) and i:
+                    st.rerun()
+    st.caption("Para renovar: marca la anterior como Renovada y crea una nueva con la nueva vigencia.")
+
+def seguimiento():
+    cli = elegir_cliente("seg_cli")
+    st.caption(f"Etapa: {cli['etapa']} · Tel: {cli['telefono']} · {cli['email']}")
+    with st.form("seg", clear_on_submit=True):
+        canal = st.selectbox("Canal", CANALES)
+        nota = st.text_area("¿Qué pasó?")
+        prox = st.date_input("Próximo contacto (opcional)", None)
+        if st.form_submit_button("Registrar seguimiento") and nota.strip():
+            guardar("seg_seguimientos", {"cliente_id": cli["id"], "fecha": str(hoy()),
+                "canal": canal, "nota": nota, "proxima": str(prox) if prox else None,
+                "operador": st.session_state.op})
+    for s in q("SELECT * FROM seg_seguimientos WHERE cliente_id=? ORDER BY id DESC", [cli["id"]]):
+        with st.container(border=True):
+            st.markdown(f"**{s['fecha']} · {s['canal']}** ({s['operador']})")
+            st.text(s["nota"])
+            if s["proxima"]:
+                if s["hecho"]:
+                    st.caption(f"Contacto del {s['proxima']} completado")
+                elif st.button(f"Marcar hecho el contacto del {s['proxima']}", key=f"h{s['id']}"):
+                    run("UPDATE seg_seguimientos SET hecho=1 WHERE id=?", [s["id"]])
+                    st.rerun()
+
+def documentos():
+    cli = elegir_cliente("doc_cli")
+    with st.form("doc", clear_on_submit=True):
+        archivos = st.file_uploader(f"PDF o texto (máximo {MAX_MB} MB cada uno)",
+            type=["pdf", "txt", "md", "csv", "doc", "docx"], accept_multiple_files=True)
+        if st.form_submit_button("Cargar documentos"):
+            for a in archivos:
+                if a.size > MAX_MB * 1024 * 1024:
+                    st.error(f"{a.name} supera {MAX_MB} MB.")
+                else:
+                    guardar("seg_documentos", {"cliente_id": cli["id"], "nombre": a.name,
+                        "mime": a.type, "contenido": a.getvalue(), "fecha": str(hoy()),
+                        "operador": st.session_state.op})
+    docs = q("SELECT id,nombre,fecha,operador FROM seg_documentos WHERE cliente_id=? ORDER BY id DESC", [cli["id"]])
+    if not docs:
+        st.caption("Este cliente no tiene documentos.")
+        return
+    por_id = {d["id"]: d for d in docs}
+    i = st.selectbox("Documento", list(por_id),
+                     format_func=lambda i: f"{por_id[i]['nombre']} ({por_id[i]['fecha']})")
+    d = q("SELECT * FROM seg_documentos WHERE id=?", [i])[0]
+    st.download_button("Descargar", d["contenido"], d["nombre"], d["mime"])
+    if st.session_state.op.startswith("Admin"):
+        ok = st.checkbox("Confirmo que quiero eliminarlo", key=f"ok{i}")
+        if st.button("Eliminar documento", disabled=not ok):
+            run("DELETE FROM seg_documentos WHERE id=?", [i])
+            st.rerun()
+
+def correos():
+    cli = elegir_cliente("mail_cli")
+    pols = q("SELECT * FROM seg_polizas WHERE cliente_id=? ORDER BY fin", [cli["id"]])
+    opciones = {"Mensaje libre": ("", f"Hola {cli['nombre']},\n\n")}
+    for p in pols:
+        opciones[f"Renovación {p['ramo']} {p['numero']}"] = (
+            f"Tu póliza de {p['ramo']} vence el {p['fin']}",
+            f"Hola {cli['nombre']},\n\nTu póliza {p['numero']} de {p['aseguradora']} vence el "
+            f"{p['fin']}. Escríbenos para gestionar la renovación.\n\nCordialmente,\nTu agencia de seguros")
+    plantilla = st.selectbox("Plantilla", list(opciones))
+    asunto0, cuerpo0 = opciones[plantilla]
+    docs = {d["id"]: d["nombre"] for d in q("SELECT id,nombre FROM seg_documentos WHERE cliente_id=?", [cli["id"]])}
+    with st.form(f"mail{cli['id']}{plantilla}"):
+        para = st.text_input("Para", cli["email"])
+        asunto = st.text_input("Asunto", asunto0)
+        cuerpo = st.text_area("Mensaje", cuerpo0, height=220)
+        adj = st.multiselect("Adjuntar documentos del cliente", list(docs), format_func=docs.get)
+        if st.form_submit_button("Enviar correo"):
+            if not para or not asunto:
+                st.error("Indica destinatario y asunto.")
+            else:
+                try:
+                    cfg = st.secrets["emails"]
+                    m = EmailMessage()
+                    m["From"], m["To"], m["Subject"] = cfg["smtp_user"], para, asunto
+                    m.set_content(cuerpo)
+                    for i in adj:
+                        d = q("SELECT * FROM seg_documentos WHERE id=?", [i])[0]
+                        tipo, sub = (d["mime"] or "application/octet-stream").split("/", 1)
+                        m.add_attachment(d["contenido"], maintype=tipo, subtype=sub, filename=d["nombre"])
+                    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
+                        s.login(cfg["smtp_user"], cfg["smtp_password"])
+                        s.send_message(m)
+                except Exception as e:
+                    st.error(f"No se pudo enviar. Revisa [emails] en secrets y los datos. Detalle: {e}")
+                else:
+                    guardar("seg_correos", {"cliente_id": cli["id"], "fecha": str(hoy()),
+                        "destino": para, "asunto": asunto, "cuerpo": cuerpo,
+                        "operador": st.session_state.op})
+    st.subheader("Historial de envíos")
+    tabla(q("SELECT fecha,destino,asunto,operador FROM seg_correos WHERE cliente_id=? ORDER BY id DESC", [cli["id"]]))
+
+crear_tablas()
+if "op" not in st.session_state:
+    encabezado("Cotiza tu seguro")
+    publico, equipo = st.tabs(["📝 Solicitar cotización o información", "🔒 Operadores"])
+    with publico:
+        portal_cliente()
+    with equipo:
+        login()
+    st.stop()
+PAGINAS = {"Panel": ("📊", panel), "Solicitudes": ("📨", solicitudes), "Clientes": ("👥", clientes), "Pólizas": ("📑", polizas),
+           "Seguimiento": ("📞", seguimiento), "Documentos": ("📁", documentos),
+           "Correos": ("✉️", correos)}
+pagina = st.session_state.setdefault("pagina", "Panel")
+with st.sidebar:
+    st.markdown('<div class="main-header"><div class="main-logo" style="font-size:30px">🛡️ Agencia</div></div>',
+                unsafe_allow_html=True)
+    for nombre, (icono, _) in PAGINAS.items():
+        if st.button(f"{icono}  {nombre}", key=f"nav_{nombre}", use_container_width=True,
+                     type="primary" if nombre == pagina else "secondary"):
+            st.session_state.pagina = nombre
+            st.rerun()
+    st.divider()
+    st.caption(f"👤 {st.session_state.op}")
+    if st.button("Cerrar sesión", use_container_width=True):
+        st.session_state.clear()
+        st.rerun()
+encabezado(f"{pagina} · {hoy():%d/%m/%Y}")
+PAGINAS[pagina][1]()
