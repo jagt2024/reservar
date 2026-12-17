@@ -103,10 +103,32 @@ def crear_tablas():
         """seg_solicitudes(id INTEGER PRIMARY KEY, fecha TEXT, tipo TEXT, producto TEXT,
            identificacion TEXT, nombre TEXT, telefono TEXT, email TEXT, mensaje TEXT,
            estado TEXT, aviso INTEGER DEFAULT 0)""",
+        """seg_solicitud_docs(id INTEGER PRIMARY KEY, solicitud_id INTEGER NOT NULL,
+           nombre TEXT, mime TEXT, contenido BLOB)""",
     ):
         run("CREATE TABLE IF NOT EXISTS " + ddl)
 
-def avisar_agencia(d):
+MAX_ARCHIVOS = 5
+TIPOS = {"pdf": ("application/pdf", b"%PDF"), "jpg": ("image/jpeg", b"\xff\xd8"),
+         "jpeg": ("image/jpeg", b"\xff\xd8"), "png": ("image/png", b"\x89PNG"),
+         "docx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", b"PK")}
+
+def revisar_archivos(archivos):
+    """Devuelve (lista de (nombre, mime, bytes), mensaje de error)."""
+    if len(archivos) > MAX_ARCHIVOS:
+        return [], f"Puedes adjuntar máximo {MAX_ARCHIVOS} archivos."
+    if sum(a.size for a in archivos) > 15 * 1024 * 1024:
+        return [], "Los archivos no pueden sumar más de 15 MB."
+    listos = []
+    for a in archivos:
+        mime, firma = TIPOS.get(a.name.rsplit(".", 1)[-1].lower(), ("", None))
+        datos = a.getvalue()
+        if firma is None or not datos.startswith(firma) or a.size > MAX_MB * 1024 * 1024:
+            return [], f"{a.name}: formato no válido o supera {MAX_MB} MB."
+        listos.append((re.sub(r"[^\w. ()-]", "_", a.name)[-100:], mime, datos))
+    return listos, ""
+
+def avisar_agencia(d, adjuntos=()):
     cfg = st.secrets["emails"]
     m = EmailMessage()
     m["From"] = cfg["smtp_user"]
@@ -114,6 +136,9 @@ def avisar_agencia(d):
     m["Reply-To"] = d["email"]
     m["Subject"] = f"Nueva solicitud de {d['tipo'].lower()}: {d['producto']}"
     m.set_content("\n".join(f"{k.capitalize()}: {v}" for k, v in d.items() if k != "estado"))
+    for nombre, mime, datos in adjuntos:
+        tipo, sub = mime.split("/", 1)
+        m.add_attachment(datos, maintype=tipo, subtype=sub, filename=nombre)
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
         s.login(cfg["smtp_user"], cfg["smtp_password"])
         s.send_message(m)
@@ -122,6 +147,8 @@ def portal_cliente():
     """Formulario público: solo escribe; nunca muestra datos guardados."""
     if st.session_state.pop("enviada", False):
         st.success("Recibimos tu solicitud. Un asesor te contactará pronto.")
+        if st.session_state.pop("fallidos", 0):
+            st.warning("Algunos archivos no se pudieron guardar; tu asesor te los pedirá de nuevo.")
     with st.form("publico"):
         tipo = st.radio("¿Qué necesitas?", ["Cotización", "Información"], horizontal=True)
         producto = st.selectbox("Producto", RAMOS)
@@ -130,12 +157,19 @@ def portal_cliente():
         tel = st.text_input("Teléfono", max_chars=20)
         email = st.text_input("Correo", max_chars=120)
         mensaje = st.text_area("Cuéntanos qué quieres asegurar", max_chars=1500)
+        archivos = st.file_uploader(
+            f"Adjunta documentos: cédula, tarjeta de propiedad, póliza actual, etc. "
+            f"(máximo {MAX_ARCHIVOS} archivos de {MAX_MB} MB, 15 MB en total)",
+            type=list(TIPOS), accept_multiple_files=True)
         acepta = st.checkbox("Autorizo el tratamiento de mis datos personales para atender esta solicitud")
         enviar = st.form_submit_button("Enviar solicitud", use_container_width=True)
     if not enviar:
         return
     nombre, ident, tel, email = (x.strip() for x in (nombre, ident, tel, email))
-    if not (nombre and ident and tel and re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+", email)):
+    adjuntos, error = revisar_archivos(archivos or [])
+    if error:
+        st.error(error)
+    elif not (nombre and ident and tel and re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+", email)):
         st.error("Completa nombre, identificación, teléfono y un correo válido.")
     elif not acepta:
         st.error("Debes autorizar el tratamiento de datos.")
@@ -146,11 +180,20 @@ def portal_cliente():
              "nombre": nombre, "telefono": tel, "email": email, "mensaje": mensaje, "estado": "Nueva"}
         id_ = run(f"INSERT INTO seg_solicitudes({','.join(d)}) VALUES({','.join('?' * len(d))})",
                   list(d.values()))
+        fallidos = 0
+        for doc in adjuntos:
+            try:
+                run("INSERT INTO seg_solicitud_docs(solicitud_id,nombre,mime,contenido) VALUES(?,?,?,?)",
+                    [id_, *doc])
+            except Exception as e:
+                fallidos += 1
+                print("Adjunto no guardado:", e)
+        st.session_state.fallidos = fallidos
         # Inscribe al prospecto sin modificar ni revelar clientes ya existentes
         run("""INSERT OR IGNORE INTO seg_clientes(identificacion,nombre,telefono,email,etapa)
                VALUES(?,?,?,?,'Prospecto')""", [ident, nombre, tel, email])
         try:
-            avisar_agencia(d)
+            avisar_agencia(d, adjuntos)
             run("UPDATE seg_solicitudes SET aviso=1 WHERE id=?", [id_])
         except Exception as e:
             print("Aviso de solicitud no enviado:", e)
@@ -169,6 +212,13 @@ def solicitudes():
                      f"#{i} {por_id[i]['nombre']} · {por_id[i]['producto']}")
     estados = ["Nueva", "En gestión", "Cerrada"]
     estado = st.selectbox("Estado", estados, estados.index(por_id[i]["estado"]), key=f"est{i}")
+    docs = q("SELECT id,nombre FROM seg_solicitud_docs WHERE solicitud_id=?", [i])
+    st.markdown(f"**Documentos adjuntos: {len(docs)}**")
+    if docs:
+        nombres = {x["id"]: x["nombre"] for x in docs}
+        j = st.selectbox("Documento", list(nombres), format_func=nombres.get, key=f"sd{i}")
+        x = q("SELECT * FROM seg_solicitud_docs WHERE id=?", [j])[0]
+        st.download_button("Descargar adjunto", x["contenido"], x["nombre"], x["mime"])
     if st.button("Actualizar estado"):
         run("UPDATE seg_solicitudes SET estado=? WHERE id=?", [estado, i])
         st.rerun()
