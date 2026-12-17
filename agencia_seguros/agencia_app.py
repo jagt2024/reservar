@@ -227,6 +227,9 @@ def solicitudes():
     if st.button("Actualizar estado"):
         run("UPDATE seg_solicitudes SET estado=? WHERE id=?", [estado, i])
         st.rerun()
+    eliminar(f"sol{i}", "Eliminar solicitud y sus adjuntos",
+             [("DELETE FROM seg_solicitud_docs WHERE solicitud_id=?", [i]),
+              ("DELETE FROM seg_solicitudes WHERE id=?", [i])])
 
 def login():
     pins = dict(st.secrets.get("operadores_pins", {}))
@@ -256,6 +259,19 @@ def guardar(tabla, datos, id_=None):
     except sqlite3.IntegrityError:
         st.error("Ya existe un registro con esa identificación o número de póliza.")
         return False
+
+def eliminar(clave, titulo, sentencias):
+    """Solo Admin. Ejecuta las sentencias en orden (primero los registros dependientes)."""
+    if not st.session_state.op.startswith("Admin"):
+        return
+    with st.popover(f"🗑️ {titulo}"):
+        st.warning("Esta acción no se puede deshacer.")
+        ok = st.checkbox("Confirmo la eliminación", key=f"ok_{clave}")
+        if st.button("Eliminar definitivamente", key=f"del_{clave}", disabled=not ok):
+            for sql, params in sentencias:
+                run(sql, params)
+            st.toast("Registro eliminado")
+            st.rerun()
 
 def elegir_cliente(clave):
     cl = {c["id"]: c for c in q("SELECT * FROM seg_clientes ORDER BY nombre")}
@@ -348,6 +364,12 @@ def clientes():
             elif guardar("seg_clientes", d, i) and i:
                 st.rerun()
 
+    if i:
+        hijos = ["seg_polizas", "seg_seguimientos", "seg_documentos", "seg_correos"]
+        eliminar(f"cli{i}", "Eliminar cliente con sus pólizas, seguimientos, documentos y correos",
+                 [(f"DELETE FROM {t} WHERE cliente_id=?", [i]) for t in hijos]
+                 + [("DELETE FROM seg_clientes WHERE id=?", [i])])
+
 def polizas():
     cli = elegir_cliente("pol_cli")
     filas = q("SELECT * FROM seg_polizas WHERE cliente_id=? ORDER BY fin DESC", [cli["id"]])
@@ -376,6 +398,8 @@ def polizas():
                 d["inicio"], d["fin"] = str(d["inicio"]), str(d["fin"])
                 if guardar("seg_polizas", d, i) and i:
                     st.rerun()
+    if i:
+        eliminar(f"pol{i}", "Eliminar esta póliza", [("DELETE FROM seg_polizas WHERE id=?", [i])])
     st.caption("Para renovar: marca la anterior como Renovada y crea una nueva con la nueva vigencia.")
 
 def seguimiento():
@@ -399,6 +423,9 @@ def seguimiento():
                 elif st.button(f"Marcar hecho el contacto del {s['proxima']}", key=f"h{s['id']}"):
                     run("UPDATE seg_seguimientos SET hecho=1 WHERE id=?", [s["id"]])
                     st.rerun()
+
+            eliminar(f"seg{s['id']}", "Eliminar seguimiento",
+                     [("DELETE FROM seg_seguimientos WHERE id=?", [s["id"]])])
 
 def documentos():
     cli = elegir_cliente("doc_cli")
@@ -468,7 +495,13 @@ def correos():
                         "destino": para, "asunto": asunto, "cuerpo": cuerpo,
                         "operador": st.session_state.op})
     st.subheader("Historial de envíos")
-    tabla(q("SELECT fecha,destino,asunto,operador FROM seg_correos WHERE cliente_id=? ORDER BY id DESC", [cli["id"]]))
+    envios = q("SELECT id,fecha,destino,asunto,operador FROM seg_correos WHERE cliente_id=? ORDER BY id DESC", [cli["id"]])
+    tabla(envios)
+    if envios:
+        por_id = {e["id"]: e for e in envios}
+        x = st.selectbox("Registro de envío", list(por_id),
+                         format_func=lambda x: f"{por_id[x]['fecha']} · {por_id[x]['asunto']}")
+        eliminar(f"mail{x}", "Eliminar del historial", [("DELETE FROM seg_correos WHERE id=?", [x])])
 
 crear_tablas()
 if "op" not in st.session_state:
