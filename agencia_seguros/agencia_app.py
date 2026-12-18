@@ -1,4 +1,5 @@
 import hmac, re, smtplib, sqlite3, time
+from urllib.parse import quote
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 from zoneinfo import ZoneInfo
@@ -108,6 +109,11 @@ def crear_tablas():
            estado TEXT, aviso INTEGER DEFAULT 0)""",
         """seg_solicitud_docs(id INTEGER PRIMARY KEY, solicitud_id INTEGER NOT NULL,
            nombre TEXT, mime TEXT, contenido BLOB)""",
+        """seg_aseguradoras(id INTEGER PRIMARY KEY, nombre TEXT UNIQUE NOT NULL,
+           email TEXT, whatsapp TEXT)""",
+        """seg_envios(id INTEGER PRIMARY KEY, solicitud_id INTEGER NOT NULL, fecha TEXT,
+           canal TEXT, aseguradora TEXT, destino TEXT, mensaje TEXT, adjuntos INTEGER,
+           operador TEXT)""",
     ):
         run("CREATE TABLE IF NOT EXISTS " + ddl)
 
@@ -206,6 +212,91 @@ def portal_cliente():
         st.session_state.num_envio = n + 1
         st.rerun()
 
+EMAIL_OK = r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+"
+
+def registrar_envio(sol, canal, aseg, destino, mensaje, n_adj):
+    guardar("seg_envios", {"solicitud_id": sol["id"], "fecha": str(hoy()), "canal": canal,
+        "aseguradora": aseg, "destino": destino, "mensaje": mensaje, "adjuntos": n_adj,
+        "operador": st.session_state.op})
+    run("UPDATE seg_solicitudes SET estado='En gestión' WHERE id=? AND estado='Nueva'", [sol["id"]])
+    st.session_state.envio_ok = True
+    st.rerun()
+
+def correo_aseguradora(destino, asunto, cuerpo, adjuntos):
+    cfg = st.secrets["emails"]
+    m = EmailMessage()
+    m["From"], m["To"] = cfg["smtp_user"], destino
+    m["Reply-To"] = cfg.get("agencia", cfg["smtp_user"])
+    m["Subject"] = " ".join(asunto.split())
+    m.set_content(cuerpo)
+    for nombre, mime, datos in adjuntos:
+        tipo, sub = mime.split("/", 1)
+        m.add_attachment(datos, maintype=tipo, subtype=sub, filename=nombre)
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as srv:
+        srv.login(cfg["smtp_user"], cfg["smtp_password"])
+        srv.send_message(m)
+
+def cotizar_aseguradora(sol):
+    st.subheader("Solicitar cotización a una aseguradora")
+    if st.session_state.pop("envio_ok", False):
+        st.success("Envío registrado en el historial de la solicitud.")
+    cat = {a["id"]: a for a in q("SELECT * FROM seg_aseguradoras ORDER BY nombre")}
+    with st.expander("➕ Administrar aseguradoras"):
+        with st.form("aseg", clear_on_submit=True):
+            n = st.text_input("Nombre de la aseguradora")
+            e = st.text_input("Correo de cotizaciones")
+            w = st.text_input("WhatsApp con indicativo (ej. 573001234567)")
+            if st.form_submit_button("Guardar aseguradora") and n.strip():
+                if guardar("seg_aseguradoras", {"nombre": n.strip(), "email": e.strip(),
+                                                "whatsapp": re.sub(r"\D", "", w)}):
+                    st.rerun()
+        if cat:
+            x = st.selectbox("Aseguradora a quitar", list(cat), format_func=lambda x: cat[x]["nombre"])
+            eliminar(f"aseg{x}", "Eliminar aseguradora", [("DELETE FROM seg_aseguradoras WHERE id=?", [x])])
+    if not cat:
+        st.info("Agrega al menos una aseguradora para poder enviar la solicitud.")
+        return
+    k = sol["id"]
+    a = cat[st.selectbox("Aseguradora", list(cat), format_func=lambda x: cat[x]["nombre"], key=f"as{k}")]
+    docs = {d["id"]: d["nombre"] for d in q("SELECT id,nombre FROM seg_solicitud_docs WHERE solicitud_id=?", [k])}
+    sel = st.multiselect("Documentos a enviar", list(docs), default=list(docs),
+                         format_func=docs.get, key=f"adj{k}_{a['id']}")
+    canal = st.radio("Canal", ["Correo", "WhatsApp"], horizontal=True, key=f"can{k}")
+    texto = (f"Cordial saludo,\n\nSolicitamos cotización de {sol['producto']} para el siguiente cliente:\n"
+             f"- Nombre: {sol['nombre']}\n- Identificación: {sol['identificacion']}\n"
+             f"- Teléfono: {sol['telefono']}\n- Correo: {sol['email']}\n"
+             f"- Detalle: {sol['mensaje'] or 'Sin detalle adicional'}\n"
+             f"- Documentos adjuntos: {len(sel)}\n\nQuedamos atentos a su respuesta.\n"
+             f"{st.session_state.op}")
+    msg = st.text_area("Mensaje", texto, height=260, key=f"msg{k}_{a['id']}_{canal}")
+    if canal == "Correo":
+        destino = st.text_input("Correo destino", a["email"] or "", key=f"dest{k}_{a['id']}").strip()
+        if st.button("Enviar correo y guardar", key=f"env{k}"):
+            if not re.fullmatch(EMAIL_OK, destino):
+                st.error("Indica un correo de destino válido.")
+            else:
+                try:
+                    adj = [tuple(r.values()) for i in sel for r in
+                           q("SELECT nombre,mime,contenido FROM seg_solicitud_docs WHERE id=?", [i])]
+                    correo_aseguradora(destino, f"Solicitud de cotización {sol['producto']} - {sol['nombre']}", msg, adj)
+                except Exception as e:
+                    st.error(f"No se pudo enviar el correo. Detalle: {e}")
+                else:
+                    registrar_envio(sol, "Correo", a["nombre"], destino, msg, len(sel))
+    else:
+        tel = re.sub(r"\D", "", st.text_input("WhatsApp destino", a["whatsapp"] or "", key=f"tel{k}_{a['id']}"))
+        tel = "57" + tel if len(tel) == 10 else tel
+        st.link_button("1) Abrir WhatsApp con el mensaje", f"https://wa.me/{tel}?text={quote(msg[:1800])}",
+                       disabled=len(tel) < 11)
+        st.caption("WhatsApp no permite adjuntar archivos desde un enlace: descarga los documentos "
+                   "de arriba y adjúntalos en el chat.")
+        if st.button("2) Registrar envío realizado", key=f"reg{k}", disabled=len(tel) < 11):
+            registrar_envio(sol, "WhatsApp", a["nombre"], tel, msg, len(sel))
+    hist = q("""SELECT fecha,canal,aseguradora,destino,adjuntos,operador FROM seg_envios
+                WHERE solicitud_id=? ORDER BY id DESC""", [k])
+    st.markdown("**Envíos a aseguradoras**")
+    tabla(hist, "Aún no se ha enviado a ninguna aseguradora.")
+
 def solicitudes():
     filas = q("SELECT * FROM seg_solicitudes ORDER BY id DESC")
     tabla(filas, "Aún no hay solicitudes.", "solicitudes.csv")
@@ -227,8 +318,11 @@ def solicitudes():
     if st.button("Actualizar estado"):
         run("UPDATE seg_solicitudes SET estado=? WHERE id=?", [estado, i])
         st.rerun()
+    st.divider()
+    cotizar_aseguradora(por_id[i])
     eliminar(f"sol{i}", "Eliminar solicitud y sus adjuntos",
-             [("DELETE FROM seg_solicitud_docs WHERE solicitud_id=?", [i]),
+             [("DELETE FROM seg_envios WHERE solicitud_id=?", [i]),
+              ("DELETE FROM seg_solicitud_docs WHERE solicitud_id=?", [i]),
               ("DELETE FROM seg_solicitudes WHERE id=?", [i])])
 
 def login():
@@ -257,7 +351,7 @@ def guardar(tabla, datos, id_=None):
         st.toast("Guardado")
         return True
     except sqlite3.IntegrityError:
-        st.error("Ya existe un registro con esa identificación o número de póliza.")
+        st.error("Ya existe un registro con esos datos.")
         return False
 
 def eliminar(clave, titulo, sentencias):
