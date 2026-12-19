@@ -1,4 +1,4 @@
-import hmac, re, smtplib, sqlite3, time
+import hmac, io, re, smtplib, sqlite3, textwrap, time
 from urllib.parse import quote
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
@@ -7,9 +7,9 @@ import pandas as pd
 import streamlit as st
 import db_conn
 
-st.set_page_config(page_title="Agencia de Seguros", page_icon="🛡️", layout="wide")
+st.set_page_config(page_title="Agente de Seguros", page_icon="🛡️", layout="wide")
 
-NEGOCIO = "Agencia de Seguros"
+NEGOCIO = "Agente de Seguros"
 
 st.markdown("""
 <style>
@@ -302,7 +302,7 @@ def solicitudes():
     tabla(filas, "Aún no hay solicitudes.", "solicitudes.csv")
     if not filas:
         return
-    st.caption("La columna aviso en 0 indica que el correo a la agencia no salió.")
+    st.caption("La columna aviso en 0 indica que el correo al agente no salió.")
     por_id = {f["id"]: f for f in filas}
     i = st.selectbox("Gestionar", list(por_id), format_func=lambda i:
                      f"#{i} {por_id[i]['nombre']} · {por_id[i]['producto']}")
@@ -324,6 +324,159 @@ def solicitudes():
              [("DELETE FROM seg_envios WHERE solicitud_id=?", [i]),
               ("DELETE FROM seg_solicitud_docs WHERE solicitud_id=?", [i]),
               ("DELETE FROM seg_solicitudes WHERE id=?", [i])])
+
+TARIFAS_ANIO = 2026
+TARIFAS_FUENTE = "Superintendencia Financiera de Colombia, tarifas máximas del SOAT 2026 (Circular Externa 022 de 2025)"
+OTRA = "Otra (taxi, bus, servicio público, etc.)"
+C1, C2, C3 = "Menos de 1.500 c.c.", "Entre 1.500 y 2.500 c.c.", "Más de 2.500 c.c."
+# Valor total en COP. Tupla = (menos de 10 años, 10 o más años). None = lo cotiza un asesor.
+# Al salir las tarifas del año siguiente, actualiza TARIFAS_ANIO, TARIFAS_FUENTE y estos valores.
+TARIFAS = {
+    "Ciclomotor": {"Único": 124100},
+    "Moto": {"Menos de 100 c.c.": 256200, "Entre 100 y 200 c.c.": 343300, "Más de 200 c.c.": 761400},
+    "Motocarro, tricimoto o cuadriciclo": {"Único": 386900},
+    "Automóvil familiar": {C1: (447300, 592900), C2: (544700, 677400), C3: (636000, 754300)},
+    "Campero o camioneta": {C1: (792800, 953000), C2: (946600, 1121400), C3: (1110300, 1274000)},
+    "Vehículo de 6 o más pasajeros": {"Menos de 2.500 c.c.": (797300, 1017700),
+                                      "2.500 c.c. o más": (1067300, 1281600)},
+    "Auto de negocio": {C1: (281600, 352000), C2: (350000, 432400), C3: (451400, None)},
+    "Oficial especial": {C1: 999500, C2: 1260200, C3: 1510600},
+    "Carga o mixto": {"Menos de 5 toneladas": 888400, "Entre 5 y 15 toneladas": 1282800,
+                      "Más de 15 toneladas": 1621900},
+}
+
+def pesos(v):
+    return "$ " + f"{v:,.0f}".replace(",", ".")
+
+def valor_soat(clase, rango, modelo):
+    t = TARIFAS[clase][rango]
+    return t[1 if hoy().year - modelo >= 10 else 0] if isinstance(t, tuple) else t
+
+def cotizacion_pdf(c):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+    buf = io.BytesIO()
+    p = canvas.Canvas(buf, pagesize=A4)
+    w, h = A4
+    p.setFillColorRGB(.02, .04, .10); p.rect(0, h - 95, w, 95, fill=1, stroke=0)
+    p.setFillColorRGB(0, .83, 1); p.setFont("Helvetica-Bold", 22); p.drawString(40, h - 48, NEGOCIO)
+    p.setFillColorRGB(1, 1, 1); p.setFont("Helvetica", 11)
+    p.drawString(40, h - 72, f"Cotización SOAT {TARIFAS_ANIO}  |  N.° {c['numero']}  |  {c['fecha']}")
+    y = h - 135
+    for k, v in [("Cliente", c["nombre"]), ("Identificación", c["ident"]), ("Placa", c["placa"]),
+                 ("Clase de vehículo", c["clase"]), ("Cilindraje / capacidad", c["rango"]),
+                 ("Modelo", c["modelo"]), ("SOAT actual vence", c["venc"])]:
+        p.setFillColorRGB(.35, .35, .35); p.setFont("Helvetica", 10); p.drawString(40, y, k.upper())
+        p.setFillColorRGB(0, 0, 0); p.setFont("Helvetica-Bold", 12); p.drawString(210, y, str(v)[:55])
+        y -= 26
+    y -= 10
+    p.setFillColorRGB(.91, .95, .95); p.roundRect(40, y - 62, w - 80, 78, 10, fill=1, stroke=0)
+    p.setFillColorRGB(.3, .3, .3); p.setFont("Helvetica", 11); p.drawString(58, y - 8, f"Valor total del SOAT {TARIFAS_ANIO}")
+    p.setFillColorRGB(0, .35, .4); p.setFont("Helvetica-Bold", 30); p.drawString(58, y - 48, pesos(c["valor"]))
+    y -= 110
+    notas = [f"Valor según la tarifa máxima oficial: {TARIFAS_FUENTE}.",
+             "El valor incluye la tarifa del RUNT y la contribución a la ADRES.",
+             "La aseguradora puede cobrar un valor igual o inferior; el valor final se confirma al expedir.",
+             "Cotización informativa: no es una póliza ni garantiza cobertura. Sujeta a verificación "
+             "de los datos del vehículo en el RUNT.",
+             f"Para expedir necesitamos: cédula del propietario y tarjeta de propiedad. "
+             f"Tarifas vigentes durante {TARIFAS_ANIO}."]
+    p.setFillColorRGB(.25, .25, .25); p.setFont("Helvetica", 9.5)
+    for n in notas:
+        for i, linea in enumerate(textwrap.wrap(n, 95)):
+            p.drawString(40 if i == 0 else 52, y, ("• " if i == 0 else "") + linea); y -= 14
+        y -= 4
+    p.save()
+    return buf.getvalue()
+
+def soat_portal():
+    st.markdown(f"Calcula el valor de tu SOAT con las **tarifas oficiales {TARIFAS_ANIO}** y descarga tu cotización.")
+    if hoy().year > TARIFAS_ANIO:
+        st.warning(f"Estas son las tarifas {TARIFAS_ANIO}. Un asesor confirmará el valor vigente.")
+    cot = st.session_state.get("soat_cot")
+    if cot:
+        st.success("Tu cotización está lista y un asesor te contactará para ayudarte a expedir el SOAT.")
+        if cot["pdf"]:
+            st.download_button("⬇️ Descargar cotización (PDF)", cot["pdf"],
+                               f"cotizacion_soat_{cot['placa']}.pdf", "application/pdf")
+        else:
+            st.info("No pudimos generar el PDF; tu asesor te enviará la cotización.")
+    a, b = st.columns(2)
+    clase = a.selectbox("Clase de vehículo", [*TARIFAS, OTRA], key="soat_clase")
+    if clase == OTRA:
+        st.info("Taxis, buses, servicio público y otras categorías los cotiza un asesor. "
+                "Usa la pestaña de cotización general y elige el producto SOAT.")
+        return
+    opciones = list(TARIFAS[clase])
+    rango = opciones[0] if len(opciones) == 1 else b.selectbox(
+        "Capacidad" if clase == "Carga o mixto" else "Cilindraje", opciones, key=f"soat_r_{clase}")
+    modelo = int(a.number_input("Año del modelo", 1970, hoy().year + 1, hoy().year - 3, key="soat_modelo"))
+    valor = valor_soat(clase, rango, modelo)
+    if valor is None:
+        st.info("Para esta combinación un asesor te dará el valor exacto. Déjanos tus datos en la pestaña de cotización general.")
+        return
+    kpis([(f"SOAT {TARIFAS_ANIO}", pesos(valor), "green"),
+          ("Antigüedad", "10 o más años" if hoy().year - modelo >= 10 else "Menos de 10 años", "cyan")])
+    st.caption(f"Fuente: {TARIFAS_FUENTE}. Para expedir necesitas la cédula del propietario y la tarjeta de propiedad.")
+    n = st.session_state.get("soat_n", 0)
+    with st.form(f"soat_form{n}"):
+        st.markdown("**Tus datos, para descargar la cotización**")
+        placa = st.text_input("Placa", max_chars=7, key=f"sp{n}")
+        nombre = st.text_input("Nombre completo del propietario", max_chars=120, key=f"sn{n}")
+        ident = st.text_input("Cédula / NIT", max_chars=20, key=f"si{n}")
+        tel = st.text_input("Celular", max_chars=20, key=f"st{n}")
+        email = st.text_input("Correo", max_chars=120, key=f"se{n}")
+        venc = st.date_input("Vencimiento de tu SOAT actual (opcional)", None, key=f"sv{n}")
+        archivos = st.file_uploader("Cédula y tarjeta de propiedad (opcional, agiliza la expedición)",
+                                    type=list(TIPOS), accept_multiple_files=True, key=f"sa{n}")
+        acepta = st.checkbox("Autorizo el tratamiento de mis datos personales para atender esta solicitud", key=f"sc{n}")
+        enviar = st.form_submit_button("Generar cotización", use_container_width=True)
+    if not enviar:
+        return
+    placa = re.sub(r"[\s-]", "", placa).upper()
+    nombre, ident, tel, email = (x.strip() for x in (nombre, ident, tel, email))
+    adjuntos, error = revisar_archivos(archivos or [])
+    if error:
+        st.error(error)
+    elif not re.fullmatch(r"[A-Z]{3}\d{2}[A-Z\d]", placa):
+        st.error("Escribe una placa válida, por ejemplo ABC123 o ABC12D.")
+    elif not (nombre and ident and tel and re.fullmatch(EMAIL_OK, email)):
+        st.error("Completa nombre, identificación, celular y un correo válido.")
+    elif not acepta:
+        st.error("Debes autorizar el tratamiento de datos.")
+    elif time.time() - st.session_state.get("ultimo_soat", 0) < 30:
+        st.warning("Espera unos segundos antes de generar otra cotización.")
+    else:
+        detalle = (f"Placa: {placa}\nClase: {clase}\nCilindraje o capacidad: {rango}\nModelo: {modelo}\n"
+                   f"Valor cotizado SOAT {TARIFAS_ANIO}: {pesos(valor)}\n"
+                   f"SOAT actual vence: {venc or 'No indicado'}")
+        d = {"fecha": str(hoy()), "tipo": "Cotización", "producto": "SOAT", "identificacion": ident,
+             "nombre": nombre, "telefono": tel, "email": email, "mensaje": detalle, "estado": "Nueva"}
+        id_ = run(f"INSERT INTO seg_solicitudes({','.join(d)}) VALUES({','.join('?' * len(d))})", list(d.values()))
+        for doc in adjuntos:
+            try:
+                run("INSERT INTO seg_solicitud_docs(solicitud_id,nombre,mime,contenido) VALUES(?,?,?,?)", [id_, *doc])
+            except Exception as e:
+                print("Adjunto SOAT no guardado:", e)
+        run("""INSERT OR IGNORE INTO seg_clientes(identificacion,nombre,telefono,email,etapa)
+               VALUES(?,?,?,?,'Prospecto')""", [ident, nombre, tel, email])
+        try:
+            avisar_agencia(d, adjuntos)
+            run("UPDATE seg_solicitudes SET aviso=1 WHERE id=?", [id_])
+        except Exception as e:
+            print("Aviso SOAT no enviado:", e)
+        c = {"numero": id_, "fecha": hoy().strftime("%d/%m/%Y"), "nombre": nombre, "ident": ident,
+             "placa": placa, "clase": clase, "rango": rango, "modelo": modelo, "valor": valor,
+             "venc": venc.strftime("%d/%m/%Y") if venc else "No indicado"}
+        try:
+            c["pdf"] = cotizacion_pdf(c)
+        except Exception as e:
+            print("PDF SOAT no generado:", e)
+            c["pdf"] = None
+        st.session_state.soat_cot = c
+        st.session_state.ultimo_soat = time.time()
+        st.session_state.soat_n = n + 1
+        st.rerun()
 
 def login():
     pins = dict(st.secrets.get("operadores_pins", {}))
@@ -557,7 +710,7 @@ def correos():
         opciones[f"Renovación {p['ramo']} {p['numero']}"] = (
             f"Tu póliza de {p['ramo']} vence el {p['fin']}",
             f"Hola {cli['nombre']},\n\nTu póliza {p['numero']} de {p['aseguradora']} vence el "
-            f"{p['fin']}. Escríbenos para gestionar la renovación.\n\nCordialmente,\nTu agencia de seguros")
+            f"{p['fin']}. Escríbenos para gestionar la renovación.\n\nCordialmente,\nTu agente de seguros")
     plantilla = st.selectbox("Plantilla", list(opciones))
     asunto0, cuerpo0 = opciones[plantilla]
     docs = {d["id"]: d["nombre"] for d in q("SELECT id,nombre FROM seg_documentos WHERE cliente_id=?", [cli["id"]])}
@@ -600,9 +753,11 @@ def correos():
 crear_tablas()
 if "op" not in st.session_state:
     encabezado("Cotiza tu seguro")
-    publico, equipo = st.tabs(["📝 Solicitar cotización o información", "🔒 Operadores"])
+    publico, soat, equipo = st.tabs(["📝 Cotización o información", "🚗 Cotizar SOAT", "🔒 Operadores"])
     with publico:
         portal_cliente()
+    with soat:
+        soat_portal()
     with equipo:
         login()
     st.stop()
@@ -611,7 +766,7 @@ PAGINAS = {"Panel": ("📊", panel), "Solicitudes": ("📨", solicitudes), "Clie
            "Correos": ("✉️", correos)}
 pagina = st.session_state.setdefault("pagina", "Panel")
 with st.sidebar:
-    st.markdown('<div class="main-header"><div class="main-logo" style="font-size:30px">🛡️ Agencia</div></div>',
+    st.markdown('<div class="main-header"><div class="main-logo" style="font-size:30px">🛡️ Agente</div></div>',
                 unsafe_allow_html=True)
     for nombre, (icono, _) in PAGINAS.items():
         if st.button(f"{icono}  {nombre}", key=f"nav_{nombre}", use_container_width=True,
