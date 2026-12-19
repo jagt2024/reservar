@@ -478,6 +478,87 @@ def soat_portal():
         st.session_state.soat_n = n + 1
         st.rerun()
 
+RUNT_URL = "https://www.runt.gov.co"
+RUNT_VEHICULO = "https://portalpublico.runt.gov.co/#/consulta-vehiculo/consulta/consulta-ciudadana"
+DATOS_PLACA = ["Placa del vehículo (ABC123 en carros, ABC12D en motos)",
+               "Tipo y número de documento del propietario", "Procedencia: nacional o extranjera",
+               "Resolver el captcha"]
+CONSULTAS_RUNT = {
+    "Vehículo por placa": {"url": RUNT_VEHICULO, "placa": True, "datos": DATOS_PLACA,
+        "ves": "Datos del vehículo, SOAT, revisión técnico-mecánica y limitaciones o prendas."},
+    "SOAT vigente": {"url": RUNT_VEHICULO, "placa": True, "datos": DATOS_PLACA,
+        "ves": "Si tu SOAT está vigente, su aseguradora y la fecha de vencimiento."},
+    "Revisión técnico-mecánica": {"url": RUNT_VEHICULO, "placa": True, "datos": DATOS_PLACA,
+        "ves": "Si la revisión está vigente y hasta cuándo."},
+    "Licencia de conducción": {"url": RUNT_URL, "placa": False,
+        "datos": ["Tipo y número de documento del conductor", "Resolver el captcha"],
+        "ves": "Estado de la licencia y multas o comparendos reportados por las autoridades de tránsito."},
+}
+TIPOS_DOC = ["Cédula de ciudadanía", "NIT", "Cédula de extranjería", "Pasaporte", "Tarjeta de identidad"]
+
+def runt_portal():
+    st.markdown("Consulta gratis la información oficial de tu vehículo o licencia en el **RUNT**. "
+                "El único portal oficial es **runt.gov.co**; desconfía de otros sitios que cobren por consultar.")
+    tipo = st.selectbox("¿Qué quieres consultar?", list(CONSULTAS_RUNT), key="runt_tipo")
+    c = CONSULTAS_RUNT[tipo]
+    st.markdown(f"**Qué verás:** {c['ves']}")
+    st.markdown("**Ten a la mano:**\n" + "\n".join(f"- {x}" for x in c["datos"]))
+    st.link_button("Abrir la consulta oficial en el RUNT ↗", c["url"], use_container_width=True)
+    if not c["placa"]:
+        st.caption("En runt.gov.co entra a la sección Ciudadanos y elige la consulta de conductor o licencia.")
+    st.info("Si tu SOAT aparece vencido o por vencer, cotízalo en la pestaña 🚗 Cotizar SOAT.")
+    st.divider()
+    st.subheader("¿Prefieres que la agencia consulte por ti?")
+    st.caption("El RUNT exige resolver un captcha, por eso la consulta la hace un asesor y te responde por correo o teléfono.")
+    if st.session_state.pop("runt_ok", False):
+        st.success("Recibimos tu solicitud. Un asesor hará la consulta y te contactará pronto.")
+    n = st.session_state.get("runt_n", 0)
+    with st.form(f"runt_form{n}"):
+        placa = proc = ""
+        if c["placa"]:
+            placa = st.text_input("Placa", max_chars=7, key=f"rp{n}")
+            proc = st.radio("Procedencia del vehículo", ["Nacional", "Extranjera"], horizontal=True, key=f"rr{n}")
+        tdoc = st.selectbox("Tipo de documento", TIPOS_DOC, key=f"rt{n}",
+                            help="Del propietario del vehículo o del conductor, según la consulta.")
+        ident = st.text_input("Número de documento", max_chars=20, key=f"ri{n}")
+        nombre = st.text_input("Tu nombre completo", max_chars=120, key=f"rn{n}")
+        tel = st.text_input("Celular", max_chars=20, key=f"rc{n}")
+        email = st.text_input("Correo", max_chars=120, key=f"re{n}")
+        acepta = st.checkbox("Autorizo a la agencia a consultar estos datos en el RUNT y a tratar mis datos personales "
+                             "para atender esta solicitud", key=f"ra{n}")
+        enviar = st.form_submit_button("Solicitar consulta", use_container_width=True)
+    if not enviar:
+        return
+    placa = re.sub(r"[\s-]", "", placa).upper()
+    ident, nombre, tel, email = (x.strip() for x in (ident, nombre, tel, email))
+    if c["placa"] and not re.fullmatch(r"[A-Z]{3}\d{2}[A-Z\d]", placa):
+        st.error("Escribe una placa válida, por ejemplo ABC123 o ABC12D.")
+    elif not (nombre and ident and tel and re.fullmatch(EMAIL_OK, email)):
+        st.error("Completa documento, nombre, celular y un correo válido.")
+    elif not acepta:
+        st.error("Debes autorizar la consulta y el tratamiento de datos.")
+    elif time.time() - st.session_state.get("ultimo_runt", 0) < 60:
+        st.warning("Espera un minuto antes de enviar otra solicitud.")
+    else:
+        detalle = f"Consulta RUNT: {tipo}\nDocumento: {tdoc} {ident}"
+        if c["placa"]:
+            detalle += f"\nPlaca: {placa}\nProcedencia: {proc}"
+        d = {"fecha": str(hoy()), "tipo": "Información", "producto": f"Consulta RUNT - {tipo}",
+             "identificacion": ident, "nombre": nombre, "telefono": tel, "email": email,
+             "mensaje": detalle, "estado": "Nueva"}
+        id_ = run(f"INSERT INTO seg_solicitudes({','.join(d)}) VALUES({','.join('?' * len(d))})", list(d.values()))
+        run("""INSERT OR IGNORE INTO seg_clientes(identificacion,nombre,telefono,email,etapa)
+               VALUES(?,?,?,?,'Prospecto')""", [ident, nombre, tel, email])
+        try:
+            avisar_agencia(d)
+            run("UPDATE seg_solicitudes SET aviso=1 WHERE id=?", [id_])
+        except Exception as e:
+            print("Aviso RUNT no enviado:", e)
+        st.session_state.ultimo_runt = time.time()
+        st.session_state.runt_n = n + 1
+        st.session_state.runt_ok = True
+        st.rerun()
+
 def login():
     pins = dict(st.secrets.get("operadores_pins", {}))
     if not pins:
@@ -753,11 +834,14 @@ def correos():
 crear_tablas()
 if "op" not in st.session_state:
     encabezado("Cotiza tu seguro")
-    publico, soat, equipo = st.tabs(["📝 Cotización o información", "🚗 Cotizar SOAT", "🔒 Operadores"])
+    publico, soat, runt, equipo = st.tabs(["📝 Cotización o información", "🚗 Cotizar SOAT",
+                                            "🔎 Consultas RUNT", "🔒 Operadores"])
     with publico:
         portal_cliente()
     with soat:
         soat_portal()
+    with runt:
+        runt_portal()
     with equipo:
         login()
     st.stop()
