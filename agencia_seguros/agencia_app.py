@@ -9,7 +9,7 @@ import db_conn
 
 st.set_page_config(page_title="Agente de Seguros", page_icon="🛡️", layout="wide")
 
-NEGOCIO = "Agente de Seguros JAGT - 3205511091 WhatsApp"
+NEGOCIO = "Agente de Seguros JAGT"
 
 st.markdown("""
 <style>
@@ -1008,7 +1008,7 @@ def correos():
 
 crear_tablas()
 if "op" not in st.session_state:
-    encabezado("Cotiza tu seguro")
+    encabezado("Cotiza tu seguro - 3205511091 WhatsApp")
     publico, soat, runt, imp, equipo = st.tabs(["📝 Cotización o información", "🚗 Cotizar SOAT",
                                                 "🔎 Consultas RUNT", "🧾 Impuesto vehicular", "🔒 Operadores"])
     with publico:
