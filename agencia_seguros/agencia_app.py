@@ -7,7 +7,7 @@ import pandas as pd
 import streamlit as st
 import db_conn
 
-st.set_page_config(page_title="Agente de Seguros", page_icon="🛡️", layout="wide")
+st.set_page_config(page_title="Agente de Seguros JAGT - 3205511091 WhatsApp", page_icon="🛡️", layout="wide")
 
 NEGOCIO = "Agente de Seguros"
 
