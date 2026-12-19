@@ -559,6 +559,181 @@ def runt_portal():
         st.session_state.runt_ok = True
         st.rerun()
 
+PARTICULAR = "Automóvil, campero o camioneta particular"
+MOTO = "Motocicleta de más de 125 c.c."
+RANGOS_2026 = (57_349_000, 129_032_000)  # Decreto 1457 de 2025 (MinHacienda)
+# Para una nueva vigencia: agrega el año aquí con sus rangos y su resolución.
+VIGENCIAS = {
+    2027: {"rangos": RANGOS_2026, "oficial": False,
+           "nota": "Estimación: el Ministerio de Transporte ya publicó la base gravable 2027 "
+                   "(Resolución 20263040049505 de 2026), pero los rangos de tarifa 2027 aún no se han reajustado "
+                   "oficialmente; se usan los de 2026."},
+    2026: {"rangos": RANGOS_2026, "oficial": True,
+           "nota": "Base gravable: Resolución 20253040048935 de 2025 (Mintransporte). "
+                   "Rangos de tarifa: Decreto 1457 de 2025 (MinHacienda)."},
+}
+# Calendarios por entidad. "adicional" = puntos que la entidad suma a la tarifa nacional.
+ENTIDADES = {
+    "Bogotá D.C.": {"adicional": 0.2, "motos": False, "calendario": {
+        2026: {"estado": "Calendario oficial de la Secretaría Distrital de Hacienda",
+               "fechas": [("Pago con 10 % de descuento", date(2026, 5, 15), 10),
+                          ("Fecha límite sin descuento", date(2026, 7, 24), 0)],
+               "cuotas": [date(2026, 7, 3), date(2026, 9, 4)]},
+        2027: {"estado": "PROYECTO de calendario 2027 de la Secretaría de Hacienda: por confirmar",
+               "fechas": [("Pago con 10 % de descuento", date(2027, 5, 14), 10),
+                          ("Fecha límite sin descuento", date(2027, 7, 23), 0)],
+               "cuotas": [date(2027, 7, 2), date(2027, 9, 3)], "spac": date(2027, 6, 18)}}},
+    "Otro departamento o municipio": {"adicional": 0.0, "motos": True, "calendario": {}},
+}
+
+def liquidar(vig, ent, clase, avaluo):
+    r1, r2 = VIGENCIAS[vig]["rangos"]
+    tarifa = 1.5 if clase == MOTO else (1.5 if avaluo <= r1 else 2.5 if avaluo <= r2 else 3.5)
+    tarifa = round(tarifa + ENTIDADES[ent]["adicional"], 2)
+    return tarifa, int(round(avaluo * tarifa / 100, -3))
+
+def plazos(vig, ent, impuesto):
+    cal = ENTIDADES[ent]["calendario"].get(vig)
+    if not cal:
+        return None, []
+    filas = [(c, f, round(impuesto * (1 - d / 100), -3)) for c, f, d in cal["fechas"]]
+    mitad = round(impuesto / 2, -3)
+    filas += [(f"Cuota {i} (pago por cuotas)", f, mitad) for i, f in enumerate(cal["cuotas"], 1)]
+    if cal.get("spac"):
+        filas.append(("Plazo para declarar y acogerse al pago por cuotas", cal["spac"], None))
+    return cal["estado"], sorted(filas, key=lambda x: x[1])
+
+def estado_fecha(f):
+    d = (f - hoy()).days
+    return "Vencida" if d < 0 else "Vence hoy" if d == 0 else f"Faltan {d} días"
+
+def liquidacion_pdf(c):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+    buf = io.BytesIO()
+    p = canvas.Canvas(buf, pagesize=A4)
+    w, h = A4
+    p.setFillColorRGB(.02, .04, .10); p.rect(0, h - 95, w, 95, fill=1, stroke=0)
+    p.setFillColorRGB(0, .83, 1); p.setFont("Helvetica-Bold", 22); p.drawString(40, h - 48, NEGOCIO)
+    p.setFillColorRGB(1, 1, 1); p.setFont("Helvetica", 11)
+    p.drawString(40, h - 72, f"Liquidación impuesto vehicular {c['vig']}  |  N.° {c['numero']}  |  {c['fecha']}")
+    y = h - 130
+    for k, v in [("Propietario", c["nombre"]), ("Identificación", c["ident"]), ("Placa", c["placa"]),
+                 ("Entidad", c["ent"]), ("Clase", c["clase"]), ("Avalúo comercial", pesos(c["avaluo"])),
+                 ("Tarifa aplicada", f"{c['tarifa']:.1f} %")]:
+        p.setFillColorRGB(.35, .35, .35); p.setFont("Helvetica", 10); p.drawString(40, y, k.upper())
+        p.setFillColorRGB(0, 0, 0); p.setFont("Helvetica-Bold", 12); p.drawString(210, y, str(v)[:55])
+        y -= 24
+    p.setFillColorRGB(.91, .95, .95); p.roundRect(40, y - 52, w - 80, 68, 10, fill=1, stroke=0)
+    p.setFillColorRGB(.3, .3, .3); p.setFont("Helvetica", 11); p.drawString(58, y - 4, "Impuesto a pagar (sin descuentos)")
+    p.setFillColorRGB(0, .35, .4); p.setFont("Helvetica-Bold", 28); p.drawString(58, y - 38, pesos(c["impuesto"]))
+    y -= 85
+    if c["fechas"]:
+        p.setFillColorRGB(0, 0, 0); p.setFont("Helvetica-Bold", 12); p.drawString(40, y, "Fechas de pago"); y -= 18
+        for concepto, f, valor in c["fechas"]:
+            p.setFont("Helvetica", 10); p.setFillColorRGB(.15, .15, .15)
+            p.drawString(40, y, f"{f:%d/%m/%Y}"); p.drawString(115, y, concepto[:52])
+            if valor:
+                p.setFont("Helvetica-Bold", 10); p.drawRightString(w - 40, y, pesos(valor))
+            y -= 16
+        p.setFont("Helvetica-Oblique", 9); p.setFillColorRGB(.4, .4, .4); p.drawString(40, y, c["estado_cal"][:105]); y -= 22
+    notas = [f"Vigencia {c['vig']}. {c['nota']}",
+             "No incluye derechos de formulario, contribuciones voluntarias, intereses ni sanciones.",
+             "Liquidación informativa: no reemplaza la factura oficial de la entidad territorial, "
+             "cuyo valor puede variar por redondeos o ajustes."]
+    p.setFillColorRGB(.25, .25, .25); p.setFont("Helvetica", 9.5)
+    for n in notas:
+        for i, linea in enumerate(textwrap.wrap(n, 98)):
+            p.drawString(40 if i == 0 else 52, y, ("• " if i == 0 else "") + linea); y -= 13
+        y -= 4
+    p.save()
+    return buf.getvalue()
+
+def impuesto_portal():
+    st.markdown("Liquida el **impuesto vehicular** y conoce tus fechas de pago. Descarga la liquidación en PDF.")
+    liq = st.session_state.get("imp_liq")
+    if liq:
+        st.success("Tu liquidación está lista. Un asesor puede ayudarte con el pago.")
+        if liq["pdf"]:
+            st.download_button("⬇️ Descargar liquidación (PDF)", liq["pdf"],
+                               f"liquidacion_impuesto_{liq['placa']}.pdf", "application/pdf")
+    a, b = st.columns(2)
+    vig = a.selectbox("Vigencia fiscal", list(VIGENCIAS), key="imp_vig")
+    ent = b.selectbox("Entidad donde está matriculado", list(ENTIDADES), key="imp_ent")
+    clase = a.selectbox("Clase de vehículo", [PARTICULAR, MOTO], key="imp_clase")
+    avaluo = int(b.number_input("Avalúo comercial en pesos (base gravable)", 0, 2_000_000_000, 0, 1_000_000,
+                                key="imp_av", help="El de la tabla del Ministerio de Transporte para tu marca, línea y modelo."))
+    st.caption("El avalúo está en tu factura del año anterior o en la tabla del Ministerio de Transporte. "
+               "Si el vehículo es nuevo, es el valor de la factura sin IVA. Las motos de 125 c.c. o menos no pagan este impuesto.")
+    if VIGENCIAS[vig]["oficial"] is False:
+        st.warning(VIGENCIAS[vig]["nota"])
+    if clase == MOTO and not ENTIDADES[ent]["motos"]:
+        st.info("Para motos en esta entidad un asesor te hace la liquidación: deja tus datos en la pestaña de cotización general.")
+        return
+    if avaluo <= 0:
+        st.info("Escribe el avalúo comercial para ver la liquidación.")
+        return
+    tarifa, impuesto = liquidar(vig, ent, clase, avaluo)
+    estado_cal, filas = plazos(vig, ent, impuesto)
+    kpis([(f"Impuesto {vig}", pesos(impuesto), "green"), ("Tarifa aplicada", f"{tarifa:.1f} %", "cyan")])
+    if filas:
+        st.caption(estado_cal)
+        tabla([{"Fecha": f"{f:%d/%m/%Y}", "Concepto": c, "Valor a pagar": pesos(v) if v else "",
+                "Estado": estado_fecha(f)} for c, f, v in filas])
+    else:
+        st.info("Las fechas de pago las define cada departamento o municipio. Consulta el calendario de tu "
+                "entidad o pide a un asesor que te las confirme.")
+    st.caption("No incluye derechos de formulario, contribuciones voluntarias, intereses ni sanciones.")
+    n = st.session_state.get("imp_n", 0)
+    with st.form(f"imp_form{n}"):
+        st.markdown("**Tus datos, para descargar la liquidación**")
+        placa = st.text_input("Placa", max_chars=7, key=f"ip{n}")
+        nombre = st.text_input("Nombre completo del propietario", max_chars=120, key=f"in{n}")
+        ident = st.text_input("Cédula / NIT", max_chars=20, key=f"ii{n}")
+        tel = st.text_input("Celular", max_chars=20, key=f"it{n}")
+        email = st.text_input("Correo", max_chars=120, key=f"ie{n}")
+        acepta = st.checkbox("Autorizo el tratamiento de mis datos personales para atender esta solicitud", key=f"ia{n}")
+        enviar = st.form_submit_button("Generar liquidación", use_container_width=True)
+    if not enviar:
+        return
+    placa = re.sub(r"[\s-]", "", placa).upper()
+    nombre, ident, tel, email = (x.strip() for x in (nombre, ident, tel, email))
+    if not re.fullmatch(r"[A-Z]{3}\d{2}[A-Z\d]", placa):
+        st.error("Escribe una placa válida, por ejemplo ABC123 o ABC12D.")
+    elif not (nombre and ident and tel and re.fullmatch(EMAIL_OK, email)):
+        st.error("Completa nombre, identificación, celular y un correo válido.")
+    elif not acepta:
+        st.error("Debes autorizar el tratamiento de datos.")
+    elif time.time() - st.session_state.get("ultimo_imp", 0) < 30:
+        st.warning("Espera unos segundos antes de generar otra liquidación.")
+    else:
+        detalle = (f"Liquidación impuesto vehicular {vig}\nPlaca: {placa}\nEntidad: {ent}\nClase: {clase}\n"
+                   f"Avalúo: {pesos(avaluo)}\nTarifa: {tarifa:.1f} %\nImpuesto: {pesos(impuesto)}")
+        d = {"fecha": str(hoy()), "tipo": "Información", "producto": "Impuesto vehicular",
+             "identificacion": ident, "nombre": nombre, "telefono": tel, "email": email,
+             "mensaje": detalle, "estado": "Nueva"}
+        id_ = run(f"INSERT INTO seg_solicitudes({','.join(d)}) VALUES({','.join('?' * len(d))})", list(d.values()))
+        run("""INSERT OR IGNORE INTO seg_clientes(identificacion,nombre,telefono,email,etapa)
+               VALUES(?,?,?,?,'Prospecto')""", [ident, nombre, tel, email])
+        try:
+            avisar_agencia(d)
+            run("UPDATE seg_solicitudes SET aviso=1 WHERE id=?", [id_])
+        except Exception as e:
+            print("Aviso impuesto no enviado:", e)
+        c = {"numero": id_, "fecha": hoy().strftime("%d/%m/%Y"), "vig": vig, "nombre": nombre,
+             "ident": ident, "placa": placa, "ent": ent, "clase": clase, "avaluo": avaluo,
+             "tarifa": tarifa, "impuesto": impuesto, "fechas": filas, "estado_cal": estado_cal or "",
+             "nota": VIGENCIAS[vig]["nota"]}
+        try:
+            c["pdf"] = liquidacion_pdf(c)
+        except Exception as e:
+            print("PDF impuesto no generado:", e)
+            c["pdf"] = None
+        st.session_state.imp_liq = c
+        st.session_state.ultimo_imp = time.time()
+        st.session_state.imp_n = n + 1
+        st.rerun()
+
 def login():
     pins = dict(st.secrets.get("operadores_pins", {}))
     if not pins:
@@ -834,14 +1009,16 @@ def correos():
 crear_tablas()
 if "op" not in st.session_state:
     encabezado("Cotiza tu seguro")
-    publico, soat, runt, equipo = st.tabs(["📝 Cotización o información", "🚗 Cotizar SOAT",
-                                            "🔎 Consultas RUNT", "🔒 Operadores"])
+    publico, soat, runt, imp, equipo = st.tabs(["📝 Cotización o información", "🚗 Cotizar SOAT",
+                                                "🔎 Consultas RUNT", "🧾 Impuesto vehicular", "🔒 Operadores"])
     with publico:
         portal_cliente()
     with soat:
         soat_portal()
     with runt:
         runt_portal()
+    with imp:
+        impuesto_portal()
     with equipo:
         login()
     st.stop()
